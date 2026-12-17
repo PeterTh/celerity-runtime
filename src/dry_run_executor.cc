@@ -26,9 +26,9 @@ void dry_run_executor::track_reducer(reduction_id rid, std::unique_ptr<reducer> 
 	(void)reducer; // destroy immediately
 }
 
-void dry_run_executor::submit(std::vector<const instruction*> instructions, std::vector<outbound_pilot> pilots) {
-	m_submission_queue.push(std::move(instructions));
-	(void)pilots; // ignore;
+void dry_run_executor::submit(instruction_batch batch) {
+	assert(!batch.profile);
+	m_submission_queue.push(std::move(batch.instructions));
 }
 
 void dry_run_executor::notify_scheduler_idle(const bool is_idle) {

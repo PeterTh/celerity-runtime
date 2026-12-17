@@ -9,6 +9,7 @@
 #include "print_utils_internal.h"
 #include "ranges.h"
 #include "recorders.h"
+#include "submission_profile.h"
 #include "testspy/scheduler_testspy.h"
 #include "tracy.h"
 #include "types.h"
@@ -32,10 +33,13 @@ namespace celerity::detail::scheduler_detail {
 
 struct event_task_available {
 	const task* tsk;
+	std::shared_ptr<submission_profile> profile;
 };
 struct event_command_available {
 	const command* cmd;
 	std::optional<instruction_graph_generator::scheduling_hint> hint;
+	std::shared_ptr<submission_profile> profile;
+	bool last_for_profile;
 };
 struct event_buffer_created {
 	buffer_id bid;
@@ -205,11 +209,17 @@ void scheduler_impl::process_task_queue_event(const task_event& evt) {
 		    assert(e.tsk != nullptr);
 		    auto& tsk = *e.tsk;
 
+		    if(e.profile) { e.profile->data.command_build_begin = e.profile->mapping.now(); }
 		    const auto commands = [&] {
 			    CELERITY_DETAIL_TRACY_ZONE_SCOPED_V("scheduler::build_task", scheduler_build_task, "T{} build", tsk.get_id());
 			    CELERITY_DETAIL_TRACY_ZONE_TEXT(utils::make_task_debug_label(tsk.get_type(), tsk.get_id(), tsk.get_debug_name()));
 			    return cggen.build_task(tsk);
 		    }(); // IIFE
+		    if(e.profile) {
+			    e.profile->data.command_build_end = e.profile->mapping.now();
+			    // A task can be entirely remote, even though its submission still has a local profile.
+			    if(commands.empty()) { dlg->flush({{}, {}, e.profile, true}); }
+		    }
 
 		    for(const auto cmd : commands) {
 			    // If there are multiple commands, the shutdown epoch must come last. m_iggen.delegate must be considered dangling after receiving
@@ -219,7 +229,7 @@ void scheduler_impl::process_task_queue_event(const task_event& evt) {
 
 			    std::optional<instruction_graph_generator::scheduling_hint> hint;
 			    if(lookahead != experimental::lookahead::none) { hint = iggen.anticipate(*cmd); }
-			    command_queue.push(event_command_available{cmd, hint});
+			    command_queue.push(event_command_available{cmd, hint, e.profile, e.profile && cmd == commands.back()});
 		    }
 	    },
 	    [&](const event_buffer_created& e) {
@@ -285,7 +295,7 @@ void scheduler_impl::process_command_queue_event(const command_event& evt) {
 	    [&](const event_command_available& e) {
 		    CELERITY_DETAIL_TRACY_ZONE_SCOPED_V("scheduler::compile_command", scheduler_compile_command, "C{} compile", e.cmd->get_id());
 		    CELERITY_DETAIL_TRACY_ZONE_TEXT("{}", print_command_type(*e.cmd));
-		    iggen.compile(*e.cmd);
+		    iggen.compile(*e.cmd, e.profile, e.last_for_profile);
 	    },
 	    [&](const event_buffer_debug_name_changed& e) {
 		    CELERITY_DETAIL_TRACY_ZONE_SCOPED_V("scheduler::buffer_name_changed", scheduler_buffer_name_changed, "B{} set name", e.bid);
@@ -346,7 +356,9 @@ scheduler::scheduler(const size_t num_nodes, const node_id local_node_id, const 
 
 scheduler::~scheduler() = default;
 
-void scheduler::notify_task_created(const task* const tsk) { m_impl->task_queue.push(event_task_available{tsk}); }
+void scheduler::notify_task_created(const task* const tsk, const std::shared_ptr<submission_profile>& profile) {
+	m_impl->task_queue.push(event_task_available{tsk, profile});
+}
 
 void scheduler::notify_buffer_created(
     const buffer_id bid, const range<3>& range, const size_t elem_size, const size_t elem_align, const allocation_id user_allocation_id) {

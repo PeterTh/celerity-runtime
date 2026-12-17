@@ -20,7 +20,7 @@ node_id runtime_testspy::get_local_nid(const runtime& rt) { return rt.m_impl->m_
 
 size_t runtime_testspy::get_num_nodes(const runtime& rt) { return rt.m_impl->m_num_nodes; }
 
-size_t runtime_testspy::get_num_local_devices(const runtime& rt) { return rt.m_impl->m_num_local_devices; }
+size_t runtime_testspy::get_num_local_devices(const runtime& rt) { return rt.m_impl->m_devices.size(); }
 
 task_graph& runtime_testspy::get_task_graph(runtime& rt) { return rt.m_impl->m_tdag; }
 

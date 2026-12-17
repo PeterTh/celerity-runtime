@@ -29,7 +29,9 @@ TEST_CASE("thread_queue forwards job results", "[thread_queue]") {
 }
 
 TEST_CASE("thread_queue reports execution times when profiling is enabled", "[thread_queue]") {
-	thread_queue tq(named_threads::thread_type::first_test, true /* enable profiling */);
+	const bool at_construction = GENERATE(true, false);
+	thread_queue tq(named_threads::thread_type::first_test, at_construction);
+	if(!at_construction) { tq.set_profiling_before_first_submit(true); }
 
 	auto evt1 = tq.submit([] {});
 	auto evt2 = tq.submit([] { std::this_thread::sleep_for(std::chrono::milliseconds(99)); });
@@ -39,4 +41,5 @@ TEST_CASE("thread_queue reports execution times when profiling is enabled", "[th
 
 	CHECK(evt1.get_native_execution_time().has_value());
 	CHECK(evt2.get_native_execution_time().value() >= std::chrono::milliseconds(99));
+	CHECK(evt1.get_host_execution_interval()->end <= evt2.get_host_execution_interval()->begin);
 }

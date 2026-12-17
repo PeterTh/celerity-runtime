@@ -1,5 +1,6 @@
 #pragma once
 
+#include "instruction_batch.h"
 #include "types.h"
 
 #include <chrono>
@@ -64,7 +65,7 @@ class executor {
 	/// Submits a list of instructions to execute once their dependencies have been fulfilled, and a list of outbound pilots to be transmitted to their
 	/// recipients as soon as possible. Instructions must be in topological order of dependencies, as must be the concatenation of all vectors passed to
 	/// subsequent invocations of this function.
-	virtual void submit(std::vector<const instruction*> instructions, std::vector<outbound_pilot> pilots) = 0;
+	virtual void submit(instruction_batch batch) = 0;
 
 	/// Informs the executor about a change of the scheduler idle state. Required for tracking starvation time.
 	virtual void notify_scheduler_idle(const bool is_idle) = 0;

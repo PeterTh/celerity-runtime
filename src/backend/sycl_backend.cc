@@ -44,6 +44,33 @@ std::optional<std::chrono::nanoseconds> sycl_event::get_native_execution_time() 
 	                                - m_first->get_profiling_info<sycl::info::event_profiling::command_start>());
 }
 
+// Only profiled kernels need the submission interval and the native timestamp cache. Copies can span several SYCL events.
+class profiled_kernel_event final : public async_event_impl {
+  public:
+	profiled_kernel_event(sycl::event event, const host_time_interval submission) : m_event(std::move(event)), m_submission(submission) {}
+
+	bool is_complete() override { return m_event.get_info<sycl::info::event::command_execution_status>() == sycl::info::event_command_status::complete; }
+
+	std::optional<kernel_timestamps> get_kernel_timestamps() override {
+		if(!m_timestamps) {
+			m_timestamps = kernel_timestamps{m_submission, m_event.get_profiling_info<sycl::info::event_profiling::command_submit>(),
+			    m_event.get_profiling_info<sycl::info::event_profiling::command_start>(),
+			    m_event.get_profiling_info<sycl::info::event_profiling::command_end>()};
+		}
+		return m_timestamps;
+	}
+
+	std::optional<std::chrono::nanoseconds> get_native_execution_time() override {
+		const auto times = *get_kernel_timestamps();
+		return std::chrono::nanoseconds(times.command_end - times.command_start);
+	}
+
+  private:
+	sycl::event m_event;
+	host_time_interval m_submission;
+	std::optional<kernel_timestamps> m_timestamps;
+};
+
 void delayed_async_event::state::set_value(async_event event) {
 	m_event = std::move(event);
 	[[maybe_unused]] const bool previously_ready = m_is_ready.exchange(true, std::memory_order_release);
@@ -63,6 +90,11 @@ void* delayed_async_event::get_result() {
 std::optional<std::chrono::nanoseconds> delayed_async_event::get_native_execution_time() {
 	assert(m_state->m_is_ready.load(std::memory_order_acquire));
 	return m_state->m_event.get_native_execution_time();
+}
+
+std::optional<kernel_timestamps> delayed_async_event::get_kernel_timestamps() {
+	assert(m_state->m_is_ready.load(std::memory_order_acquire));
+	return m_state->m_event.get_kernel_timestamps();
 }
 
 template <typename DagManager>
@@ -279,14 +311,18 @@ async_event sycl_backend::enqueue_device_kernel(const device_id device, const si
 {
 	return enqueue_device_work(device, lane, [=, this, acc_infos = std::move(accessor_infos)](sycl::queue& queue) mutable {
 		CELERITY_DETAIL_TRACY_ZONE_SCOPED("sycl::submit", sycl_submit);
+		host_time_interval submission;
+		if(m_impl->profiling) { submission.begin = std::chrono::steady_clock::now(); }
 		auto event = queue.submit([&](sycl::handler& sycl_cgh) {
 			auto& hydrator = closure_hydrator::get_instance();
 			hydrator.arm(target::device, std::move(acc_infos));
 			const auto launch_hydrated = hydrator.hydrate<target::device>(sycl_cgh, launch);
 			launch_hydrated(sycl_cgh, execution_range, reduction_ptrs);
 		});
+		if(m_impl->profiling) { submission.end = std::chrono::steady_clock::now(); }
 		sycl_backend_detail::flush(queue);
-		return make_async_event<sycl_backend_detail::sycl_event>(std::move(event), m_impl->profiling);
+		if(m_impl->profiling) { return make_async_event<sycl_backend_detail::profiled_kernel_event>(std::move(event), submission); }
+		return make_async_event<sycl_backend_detail::sycl_event>(std::move(event), false);
 	});
 }
 

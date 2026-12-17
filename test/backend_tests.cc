@@ -418,12 +418,23 @@ TEST_CASE("backends report execution time iff profiling is enabled", "[backend]"
 			    });
 		    },
 		    {}, box_cast<3>(box<0>()), {});
+		test_utils::await(event);
+		const auto times = event.get_kernel_timestamps();
+		CHECK(times.has_value() == enable_profiling);
+		if(times) {
+			CHECK(times->submission.begin <= times->submission.end);
+			CHECK(event.get_native_execution_time() == std::chrono::nanoseconds(times->command_end - times->command_start));
+		}
 	}
 
 	SECTION("on host tasks") {
 		event = backend->enqueue_host_task(
 		    0 /* lane */, [&](const range<3>&, const box<3>&, const communicator*) { std::this_thread::sleep_for(std::chrono::milliseconds(1)); }, {}, ones,
 		    box_cast<3>(box<0>()), nullptr);
+		test_utils::await(event);
+		const auto interval = event.get_host_execution_interval();
+		CHECK(interval.has_value() == enable_profiling);
+		if(interval) { CHECK(event.get_native_execution_time() == interval->end - interval->begin); }
 	}
 
 	const auto unit_box = box_cast<3>(box<0>());

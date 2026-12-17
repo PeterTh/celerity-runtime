@@ -11,6 +11,7 @@
 #include "print_utils.h"
 #include "print_utils_internal.h"
 #include "receive_arbiter.h"
+#include "submission_profile.h"
 #include "system_info.h"
 #include "tracy.h"
 #include "types.h"
@@ -334,6 +335,7 @@ struct live_executor::impl {
 
 	receive_arbiter recv_arbiter{*root_communicator};
 	out_of_order_engine engine{backend->get_system_info()};
+	instruction_profiler profiler;
 
 	bool backend_initialized = false;
 	bool expecting_more_submissions = true; ///< shutdown epoch has not been executed yet
@@ -451,6 +453,7 @@ void live_executor::impl::run() {
 	}
 
 	assert(in_flight_async_instructions.empty());
+	assert(profiler.empty());
 	// check that for each alloc_instruction, we executed a corresponding free_instruction
 	assert(std::all_of(allocations.begin(), allocations.end(),
 	    [](const std::pair<allocation_id, void*>& p) { return p.first == null_allocation_id || p.first.get_memory_id() == user_memory_id; }));
@@ -485,13 +488,14 @@ void live_executor::impl::poll_submission_queue() {
 			    backend->init(init.enable_profiling);
 			    backend_initialized = true;
 		    },
-		    [&](const instruction_pilot_batch& batch) {
+		    [&](const instruction_batch& batch) {
 			    for(const auto incoming_instr : batch.instructions) {
 				    engine.submit(incoming_instr);
 			    }
 			    for(const auto& pilot : batch.pilots) {
 				    root_communicator->send_outbound_pilot(pilot);
 			    }
+			    if(batch.profile) { profiler.track(batch); }
 			    CELERITY_DETAIL_IF_TRACY_ENABLED(tracy->assignment_queue_length_plot.update(engine.get_assignment_queue_length()));
 		    },
 		    [&](const user_allocation_transfer& uat) {
@@ -555,6 +559,7 @@ void live_executor::impl::retire_async_instruction(const instruction_id iid, asy
 	}
 
 	engine.complete_assigned(iid);
+	if(!profiler.empty()) { profiler.retire(iid, &async.event); }
 
 	CELERITY_DETAIL_IF_TRACY_ENABLED(tracy->assignment_queue_length_plot.update(engine.get_assignment_queue_length()));
 }
@@ -586,6 +591,7 @@ auto live_executor::impl::dispatch(const Instr& instr, const out_of_order_engine
 	})
 
 	engine.complete_assigned(iid);
+	if(!profiler.empty()) { profiler.retire(iid); }
 
 	CELERITY_DETAIL_IF_TRACY_ENABLED({
 		tracy->assigned_instructions_plot.update(in_flight_async_instructions.size());
@@ -618,6 +624,7 @@ void live_executor::impl::try_issue_one_instruction() {
 	CELERITY_DETAIL_IF_TRACY_ENABLED(tracy->assignment_queue_length_plot.update(engine.get_assignment_queue_length()));
 
 	CELERITY_DETAIL_TRACY_ZONE_SCOPED("executor::issue", executor_issue);
+	if(!profiler.empty()) { profiler.issue(assignment->instruction->get_id()); }
 	matchbox::match(*assignment->instruction, [&](const auto& instr) { dispatch(instr, *assignment); });
 	made_progress = true;
 }
@@ -974,9 +981,7 @@ void live_executor::track_reducer(const reduction_id rid, std::unique_ptr<reduce
 	m_submission_queue.push(live_executor_detail::reducer_transfer{rid, std::move(reducer)});
 }
 
-void live_executor::submit(std::vector<const instruction*> instructions, std::vector<outbound_pilot> pilots) {
-	m_submission_queue.push(live_executor_detail::instruction_pilot_batch{std::move(instructions), std::move(pilots)});
-}
+void live_executor::submit(instruction_batch batch) { m_submission_queue.push(std::move(batch)); }
 
 void live_executor::notify_scheduler_idle(const bool is_idle) {
 	m_submission_queue.push(live_executor_detail::scheduler_idle_state_change{.is_idle = is_idle});

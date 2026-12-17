@@ -60,7 +60,7 @@ class scheduler {
 	/**
 	 * @brief Notifies the scheduler that a new task has been created and is ready for scheduling.
 	 */
-	void notify_task_created(const task* tsk);
+	void notify_task_created(const task* tsk, const std::shared_ptr<submission_profile>& profile = {});
 
 	void notify_buffer_created(buffer_id bid, const range<3>& range, size_t elem_size, size_t elem_align, allocation_id user_allocation_id);
 

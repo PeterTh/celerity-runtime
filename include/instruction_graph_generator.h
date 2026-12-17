@@ -1,6 +1,7 @@
 #pragma once
 
 #include "grid.h"
+#include "instruction_batch.h"
 #include "ranges.h"
 #include "types.h"
 
@@ -57,7 +58,7 @@ class instruction_graph_generator {
 		/// generator guarantees that instruction pointers are stable and the pointed-to instructions are both immutable and safe to read from other threads.
 		///
 		/// This is exposed as a single function on vectors to minimize lock contention in a threaded delegate implementations.
-		virtual void flush(std::vector<const instruction*> instructions, std::vector<outbound_pilot> pilots) = 0;
+		virtual void flush(instruction_batch batch) = 0;
 	};
 
 	struct policy_set {
@@ -126,7 +127,7 @@ class instruction_graph_generator {
 	scheduling_hint anticipate(const command& cmd);
 
 	/// Compiles a command-graph node into a set of instructions, which are inserted into the shared instruction graph, and updates tracking structures.
-	void compile(const command& cmd);
+	void compile(const command& cmd, const std::shared_ptr<submission_profile>& profile = {}, bool last_for_profile = false);
 
   private:
 	/// Default-constructs a `policy_set` - this must be a function because we can't use the implicit default constructor of `policy_set`, which has member

@@ -2,6 +2,7 @@
 
 #include <cassert>
 #include <chrono>
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <type_traits>
@@ -9,6 +10,18 @@
 
 
 namespace celerity::detail {
+
+struct host_time_interval {
+	std::chrono::steady_clock::time_point begin;
+	std::chrono::steady_clock::time_point end;
+};
+
+struct kernel_timestamps {
+	host_time_interval submission;
+	uint64_t command_submit;
+	uint64_t command_start;
+	uint64_t command_end;
+};
 
 /// Abstract base class for `async_event` implementations.
 class async_event_impl {
@@ -28,8 +41,12 @@ class async_event_impl {
 	/// void* return type on async_event_impl is somewhat leaky, but we don't gain much by wrapping it in a std::any.
 	virtual void* get_result() { return nullptr; }
 
-	/// Returns the time execution time as measured if profiling was enabled in the issuing component. Requires `is_complete()` to be true.
+	/// Returns the execution time as measured if profiling was enabled in the issuing component. Requires `is_complete()` to be true.
 	virtual std::optional<std::chrono::nanoseconds> get_native_execution_time() { return std::nullopt; }
+
+	/// These queries are only meaningful for completed profiled host tasks and device kernels, respectively.
+	virtual std::optional<host_time_interval> get_host_execution_interval() { return std::nullopt; }
+	virtual std::optional<kernel_timestamps> get_kernel_timestamps() { return std::nullopt; }
 };
 
 /// `async_event` implementation that is immediately complete. Used to report synchronous completion of some operations within an otherwise asynchronous
@@ -65,6 +82,15 @@ class [[nodiscard]] async_event {
 	std::optional<std::chrono::nanoseconds> get_native_execution_time() const {
 		assert(m_impl != nullptr);
 		return m_impl->get_native_execution_time();
+	}
+
+	std::optional<host_time_interval> get_host_execution_interval() const {
+		assert(m_impl != nullptr);
+		return m_impl->get_host_execution_interval();
+	}
+	std::optional<kernel_timestamps> get_kernel_timestamps() const {
+		assert(m_impl != nullptr);
+		return m_impl->get_kernel_timestamps();
 	}
 
   private:

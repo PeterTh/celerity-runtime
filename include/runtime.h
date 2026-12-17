@@ -2,10 +2,12 @@
 
 #include "cgf.h"
 #include "device_selector.h"
+#include "profiling.h"
 #include "ranges.h"
 #include "types.h"
 
 #include <memory>
+#include <optional>
 
 
 namespace celerity {
@@ -36,7 +38,11 @@ namespace detail {
 		runtime& operator=(runtime&&) = delete;
 		~runtime() = default;
 
-		task_id submit(raw_command_group&& cg);
+		task_id submit(raw_command_group&& cg, const std::shared_ptr<submission_profile>& profile = {});
+
+		std::shared_ptr<submission_profile> begin_profiling();
+
+		void recalibrate_profiling_clocks();
 
 		task_id fence(buffer_access access, std::unique_ptr<task_promise> fence_promise);
 
@@ -44,7 +50,7 @@ namespace detail {
 
 		task_id sync(detail::epoch_action action);
 
-		void create_queue();
+		void create_queue(std::optional<experimental::profiling_clock> clock = std::nullopt);
 
 		void destroy_queue();
 

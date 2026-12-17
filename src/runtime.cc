@@ -14,6 +14,7 @@
 #include "print_graph.h"
 #include "print_utils.h"
 #include "print_utils_internal.h"
+#include "profiling_session.h"
 #include "ranges.h"
 #include "reduction.h"
 #include "scheduler.h"
@@ -96,7 +97,10 @@ namespace detail {
 
 		~impl();
 
-		task_id submit(raw_command_group&& cg);
+		task_id submit(raw_command_group&& cg, const std::shared_ptr<submission_profile>& profile);
+
+		profiling_session& get_profiling_session();
+		void recalibrate_profiling_clocks();
 
 		task_id fence(buffer_access access, std::unique_ptr<task_promise> fence_promise);
 
@@ -104,7 +108,7 @@ namespace detail {
 
 		task_id sync(detail::epoch_action action);
 
-		void create_queue();
+		void create_queue(std::optional<experimental::profiling_clock> clock);
 
 		void destroy_queue();
 
@@ -141,7 +145,8 @@ namespace detail {
 		std::unique_ptr<config> m_cfg;
 		size_t m_num_nodes = 0;
 		node_id m_local_nid = 0;
-		size_t m_num_local_devices = 0;
+		std::vector<sycl::device> m_devices;
+		std::unique_ptr<profiling_session> m_profiling;
 
 		// track all instances of celerity::queue, celerity::buffer and celerity::host_object to sanity-check runtime destruction
 		bool m_queues_initialized = false;
@@ -176,10 +181,10 @@ namespace detail {
 		void maybe_prune_task_graph();
 
 		// task_manager::delegate
-		void task_created(const task* tsk) override;
+		void task_created(const task* tsk, const std::shared_ptr<submission_profile>& profile) override;
 
 		// scheduler::delegate
-		void flush(std::vector<const instruction*> instructions, std::vector<outbound_pilot> pilot) override;
+		void flush(instruction_batch batch) override;
 		void on_scheduler_idle() override;
 		void on_scheduler_busy() override;
 
@@ -402,7 +407,7 @@ namespace detail {
 		// task_manager will pass generated tasks through its delegate, so generate the init epoch only after the scheduler has been initialized
 		m_task_mngr->generate_epoch_task(epoch_action::init);
 
-		m_num_local_devices = system.devices.size();
+		m_devices = std::move(devices);
 	}
 
 	void runtime::impl::require_call_from_application_thread() const {
@@ -480,15 +485,18 @@ namespace detail {
 		m_command_recorder.reset();
 		m_task_recorder.reset();
 
+		m_profiling.reset(); // release the profiling communicator before finalizing MPI
 		cgf_diagnostics::teardown();
 
 		if(!s_test_mode) { mpi_finalize_once(); }
 	}
 
-	task_id runtime::impl::submit(raw_command_group&& cg) {
+	task_id runtime::impl::submit(raw_command_group&& cg, const std::shared_ptr<submission_profile>& profile) {
 		require_call_from_application_thread();
 		maybe_prune_task_graph();
-		return m_task_mngr->generate_command_group_task(std::move(cg));
+		assert(m_queues_initialized);
+		if(profile) { profile->data.task_build_begin = profile->mapping.now(); }
+		return m_task_mngr->generate_command_group_task(std::move(cg), profile);
 	}
 
 	task_id runtime::impl::fence(buffer_access access, std::unique_ptr<task_promise> fence_promise) {
@@ -560,17 +568,21 @@ namespace detail {
 
 	// task_manager::delegate
 
-	void runtime::impl::task_created(const task* tsk) {
+	void runtime::impl::task_created(const task* tsk, const std::shared_ptr<submission_profile>& profile) {
 		assert(m_schdlr != nullptr);
-		m_schdlr->notify_task_created(tsk);
+		if(profile) {
+			profile->data.task_id = tsk->get_id();
+			profile->data.task_build_end = profile->mapping.now();
+		}
+		m_schdlr->notify_task_created(tsk, profile);
 	}
 
 	// scheduler::delegate
 
-	void runtime::impl::flush(std::vector<const instruction*> instructions, std::vector<outbound_pilot> pilots) {
+	void runtime::impl::flush(instruction_batch batch) {
 		// thread-safe
 		assert(m_exec != nullptr);
-		m_exec->submit(std::move(instructions), std::move(pilots));
+		m_exec->submit(std::move(batch));
 	}
 
 	void runtime::impl::on_scheduler_idle() {
@@ -608,14 +620,28 @@ namespace detail {
 		m_latest_horizon_reached = std::nullopt; // Any non-applied horizon is now behind the epoch and will therefore never become an epoch itself
 	}
 
-	void runtime::impl::create_queue() {
+	void runtime::impl::create_queue(const std::optional<experimental::profiling_clock> clock) {
 		require_call_from_application_thread();
 		if(!m_queues_initialized) {
-			m_exec->init_backend(m_cfg->should_enable_device_profiling());
+			if(clock) {
+				if(is_dry_run()) { throw std::runtime_error("Submission profiling is unavailable in dry runs."); }
+				m_profiling = std::make_unique<profiling_session>(*clock, m_local_nid, m_num_nodes, m_devices);
+			}
+			m_exec->init_backend(clock.has_value() || m_cfg->should_enable_device_profiling());
 			m_queues_initialized = true;
+		} else if(clock.has_value() != (m_profiling != nullptr) || (clock && *clock != m_profiling->get_mode())) {
+			throw std::logic_error("All queues in a Celerity runtime must use the same profiling setting and clock.");
 		}
 		++m_num_live_queues;
 	}
+
+	profiling_session& runtime::impl::get_profiling_session() {
+		require_call_from_application_thread();
+		if(!m_profiling) { throw std::logic_error("Submission profiling is not enabled."); }
+		return *m_profiling;
+	}
+
+	void runtime::impl::recalibrate_profiling_clocks() { get_profiling_session().recalibrate(m_devices); }
 
 	void runtime::impl::destroy_queue() {
 		require_call_from_application_thread();
@@ -737,7 +763,11 @@ namespace detail {
 
 	void runtime::shutdown() { s_instance.m_impl.reset(); }
 
-	task_id runtime::submit(raw_command_group&& cg) { return m_impl->submit(std::move(cg)); }
+	task_id runtime::submit(raw_command_group&& cg, const std::shared_ptr<submission_profile>& profile) { return m_impl->submit(std::move(cg), profile); }
+
+	std::shared_ptr<submission_profile> runtime::begin_profiling() { return m_impl->get_profiling_session().begin_submission(); }
+
+	void runtime::recalibrate_profiling_clocks() { m_impl->recalibrate_profiling_clocks(); }
 
 	task_id runtime::fence(buffer_access access, std::unique_ptr<task_promise> fence_promise) {
 		return m_impl->fence(std::move(access), std::move(fence_promise));
@@ -747,7 +777,7 @@ namespace detail {
 
 	task_id runtime::sync(detail::epoch_action action) { return m_impl->sync(action); }
 
-	void runtime::create_queue() { m_impl->create_queue(); }
+	void runtime::create_queue(const std::optional<experimental::profiling_clock> clock) { m_impl->create_queue(clock); }
 
 	void runtime::destroy_queue() { m_impl->destroy_queue(); }
 
