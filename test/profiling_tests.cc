@@ -205,6 +205,25 @@ TEST_CASE("native timestamps are queried once and only on demand", "[profiling]"
 	CHECK(queries == 0);
 }
 
+TEST_CASE_METHOD(test_utils::runtime_fixture, "discarding a pending event releases its profile without cancelling the task", "[profiling]") {
+	bool ran = false;
+	queue q{enable_profiling{}, cx::profiling_clock::local};
+	auto& rt = runtime::get_instance();
+	std::promise<void> release;
+	const auto gate = release.get_future().share();
+	scheduler_testspy::begin_inspect_thread(runtime_testspy::get_schdlr(rt), {[gate](const auto&) { gate.wait_for(5s); }});
+
+	auto profile = rt.begin_profiling();
+	const auto observer = std::weak_ptr(profile);
+	rt.submit(invoke_command_group_function([&](handler& cgh) { cgh.host_task(on_master_node, [&] { ran = true; }); }), profile);
+	profile.reset();
+	const auto discarded = observer.expired();
+	release.set_value();
+	q.wait();
+	CHECK(discarded);
+	CHECK(ran);
+}
+
 TEST_CASE_METHOD(test_utils::runtime_fixture, "event copies can be queried concurrently after graph pruning", "[profiling]") {
 	queue q{enable_profiling{}};
 	buffer<int, 1> buf(64);

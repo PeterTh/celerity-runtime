@@ -1,4 +1,5 @@
 #include "../test_utils.h"
+#include "submission_profile.h"
 
 #include <algorithm>
 
@@ -553,13 +554,23 @@ namespace detail {
 
 	TEST_CASE_METHOD(test_utils::runtime_fixture, "all nodes reject mismatched or empty events and can continue profiling", "[profiling]") {
 		namespace cx = experimental;
+		runtime::init(nullptr, nullptr);
+		auto& rt = runtime::get_instance();
+		if(runtime_testspy::get_num_nodes(rt) < 2) { SKIP("Test needs at least 2 participating nodes"); }
+		const auto nid = runtime_testspy::get_local_nid(rt);
+		const auto clock = nid == 0 ? cx::profiling_clock::shared : cx::profiling_clock::local;
+		CHECK_THROWS_AS((queue{property::queue::enable_profiling{}, clock}), std::logic_error);
 		queue q{property::queue::enable_profiling{}, cx::profiling_clock::local};
-		if(runtime_testspy::get_num_nodes(runtime::get_instance()) < 2) { SKIP("Test needs at least 2 participating nodes"); }
-		const auto nid = runtime_testspy::get_local_nid(runtime::get_instance());
 		const auto a = q.submit([](handler& cgh) { cgh.host_task(on_master_node, [] {}); });
 		const auto b = q.submit([](handler& cgh) { cgh.host_task(on_master_node, [] {}); });
 		CHECK_THROWS_AS(cx::aggregate_event(nid == 0 ? a : b), std::logic_error);
 		CHECK_THROWS_AS(cx::aggregate_event(nid == 0 ? a : cx::local_event{}), std::logic_error);
+		// If a single node fails to extract its SYCL timestamps, the other nodes must also return from the collective.
+		const auto failed = rt.begin_profiling();
+		if(nid == 0) { failed->kernels.push_back({0, make_complete_event()}); }
+		failed->all_batches_received = true;
+		failed->complete_if_ready();
+		CHECK_THROWS_AS(rt.aggregate_event(failed), std::runtime_error);
 		CHECK(cx::aggregate_event(a).host_task_end.count() == 1);
 	}
 
