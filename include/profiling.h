@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <utility>
 #include <vector>
 
 
@@ -130,7 +131,7 @@ class local_event {
   private:
 	friend class celerity::queue;
 	friend aggregated_event aggregate_event(const local_event& event);
-	explicit local_event(std::shared_ptr<detail::submission_profile> profile);
+	explicit local_event(std::shared_ptr<detail::submission_profile> profile) : m_profile(std::move(profile)) {}
 
 	std::shared_ptr<detail::submission_profile> m_profile;
 };

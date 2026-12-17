@@ -19,6 +19,7 @@
 #include <cstddef>
 #include <cstdlib>
 #include <deque>
+#include <iterator>
 #include <memory>
 #include <optional>
 #include <string>
@@ -33,7 +34,8 @@ namespace celerity::detail::scheduler_detail {
 
 struct event_task_available {
 	const task* tsk;
-	std::shared_ptr<submission_profile> profile;
+	// Avoid tracking instructions if the application has already discarded its event when the scheduler picks up the task.
+	std::weak_ptr<submission_profile> profile;
 };
 struct event_command_available {
 	const command* cmd;
@@ -82,8 +84,8 @@ class task_queue {
 		if(m_local_queue.empty()) {
 			// We can frequently suspend / resume the scheduler thread without adding latency as long as the executor remains busy
 			m_global_queue.wait_while_empty();
-			const auto& batch = m_global_queue.pop_all();
-			m_local_queue.insert(m_local_queue.end(), batch.begin(), batch.end());
+			auto& batch = m_global_queue.pop_all();
+			m_local_queue.insert(m_local_queue.end(), std::make_move_iterator(batch.begin()), std::make_move_iterator(batch.end()));
 			assert(!m_local_queue.empty());
 		}
 		auto evt = std::move(m_local_queue.front());
@@ -209,16 +211,17 @@ void scheduler_impl::process_task_queue_event(const task_event& evt) {
 		    assert(e.tsk != nullptr);
 		    auto& tsk = *e.tsk;
 
-		    if(e.profile) { e.profile->data.command_build_begin = e.profile->mapping.now(); }
+		    const auto profile = e.profile.lock();
+		    if(profile) { profile->data.command_build_begin = profile->mapping.now(); }
 		    const auto commands = [&] {
 			    CELERITY_DETAIL_TRACY_ZONE_SCOPED_V("scheduler::build_task", scheduler_build_task, "T{} build", tsk.get_id());
 			    CELERITY_DETAIL_TRACY_ZONE_TEXT(utils::make_task_debug_label(tsk.get_type(), tsk.get_id(), tsk.get_debug_name()));
 			    return cggen.build_task(tsk);
 		    }(); // IIFE
-		    if(e.profile) {
-			    e.profile->data.command_build_end = e.profile->mapping.now();
+		    if(profile) {
+			    profile->data.command_build_end = profile->mapping.now();
 			    // A task can be entirely remote, even though its submission still has a local profile.
-			    if(commands.empty()) { dlg->flush({{}, {}, e.profile, true}); }
+			    if(commands.empty()) { dlg->flush({{}, {}, profile, true}); }
 		    }
 
 		    for(const auto cmd : commands) {
@@ -229,7 +232,7 @@ void scheduler_impl::process_task_queue_event(const task_event& evt) {
 
 			    std::optional<instruction_graph_generator::scheduling_hint> hint;
 			    if(lookahead != experimental::lookahead::none) { hint = iggen.anticipate(*cmd); }
-			    command_queue.push(event_command_available{cmd, hint, e.profile, e.profile && cmd == commands.back()});
+			    command_queue.push(event_command_available{cmd, hint, profile, profile && cmd == commands.back()});
 		    }
 	    },
 	    [&](const event_buffer_created& e) {

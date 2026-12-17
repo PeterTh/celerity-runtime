@@ -148,8 +148,6 @@ void instruction_profiler::retire(const instruction_id iid, async_event* const e
 
 namespace celerity::experimental {
 
-local_event::local_event(std::shared_ptr<detail::submission_profile> profile) : m_profile(std::move(profile)) {}
-
 std::optional<event_profile> local_event::try_get_profiling_info() const {
 	if(!valid()) { throw std::logic_error("Cannot query an empty local_event. Enable profiling when constructing the queue."); }
 	if(!m_profile->is_ready()) return std::nullopt;
