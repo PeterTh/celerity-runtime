@@ -14,6 +14,9 @@
 
 namespace celerity::detail::live_executor_detail {
 
+struct backend_init {
+	bool enable_profiling;
+};
 struct instruction_pilot_batch {
 	std::vector<const instruction*> instructions;
 	std::vector<outbound_pilot> pilots;
@@ -33,7 +36,8 @@ struct reducer_transfer {
 struct scheduler_idle_state_change {
 	bool is_idle = false;
 };
-using submission = std::variant<instruction_pilot_batch, user_allocation_transfer, host_object_transfer, reducer_transfer, scheduler_idle_state_change>;
+using submission =
+    std::variant<backend_init, instruction_pilot_batch, user_allocation_transfer, host_object_transfer, reducer_transfer, scheduler_idle_state_change>;
 
 } // namespace celerity::detail::live_executor_detail
 
@@ -62,6 +66,7 @@ class live_executor final : public executor {
 
 	~live_executor() override;
 
+	void init_backend(bool enable_profiling) override;
 	void track_user_allocation(allocation_id aid, void* ptr) override;
 	void track_host_object_instance(host_object_id hoid, std::unique_ptr<host_object_instance> instance) override;
 	void track_reducer(reduction_id rid, std::unique_ptr<reducer> reducer) override;

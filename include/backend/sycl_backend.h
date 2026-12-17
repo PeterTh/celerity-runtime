@@ -82,8 +82,6 @@ class sycl_backend : public backend {
 		// If `per_device_submission_threads` is true, operations on each device will be enqueued on a separate worker thread.
 		// If false, all operations will be enqueued on the executor thread.
 		bool per_device_submission_threads = true;
-		// If `profiling` is true, events for asynchronous operations will report native execution times.
-		bool profiling = false;
 	};
 
 	explicit sycl_backend(const std::vector<sycl::device>& devices, const configuration& config);
@@ -95,7 +93,7 @@ class sycl_backend : public backend {
 
 	const system_info& get_system_info() const override;
 
-	void init() override;
+	void init(bool enable_profiling) override;
 
 	void* debug_alloc(size_t size) override;
 

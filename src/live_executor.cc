@@ -335,6 +335,7 @@ struct live_executor::impl {
 	receive_arbiter recv_arbiter{*root_communicator};
 	out_of_order_engine engine{backend->get_system_info()};
 
+	bool backend_initialized = false;
 	bool expecting_more_submissions = true; ///< shutdown epoch has not been executed yet
 	std::unordered_map<instruction_id, async_instruction_state> in_flight_async_instructions;
 	std::unordered_map<allocation_id, void*> allocations{{null_allocation_id, nullptr}}; ///< obtained from alloc_instruction or track_user_allocation
@@ -414,7 +415,6 @@ void live_executor::impl::run() {
 	// this closure hydrator instantiation is not necessary in normal execution iff device submission threads are enabled,
 	// but it is still required for testing purposes, so always making it available on this thread is the simplest solution
 	closure_hydrator::make_available();
-	backend->init();
 
 	uint8_t check_overflow_counter = 0;
 	std::optional<std::chrono::steady_clock::time_point> active_since;
@@ -445,7 +445,7 @@ void live_executor::impl::run() {
 		try_issue_one_instruction(); // potentially expensive, so only issue one per loop to continue checking for async completion in between
 
 		if(++check_overflow_counter == 0) { // once every 256 iterations
-			backend->check_async_errors();
+			if(backend_initialized) backend->check_async_errors();
 			check_progress();
 		}
 	}
@@ -480,6 +480,11 @@ void live_executor::impl::poll_submission_queue() {
 		CELERITY_DETAIL_TRACY_ZONE_SCOPED("executor::fetch", executor_fetch);
 		matchbox::match(
 		    submission,
+		    [&](const backend_init& init) {
+			    assert(!backend_initialized);
+			    backend->init(init.enable_profiling);
+			    backend_initialized = true;
+		    },
 		    [&](const instruction_pilot_batch& batch) {
 			    for(const auto incoming_instr : batch.instructions) {
 				    engine.submit(incoming_instr);
@@ -952,6 +957,8 @@ live_executor::live_executor(std::unique_ptr<backend> backend, std::unique_ptr<c
 live_executor::~live_executor() {
 	m_thread.join(); // thread_main will exit only after executing shutdown epoch
 }
+
+void live_executor::init_backend(const bool enable_profiling) { m_submission_queue.push(backend_init{enable_profiling}); }
 
 void live_executor::track_user_allocation(const allocation_id aid, void* const ptr) {
 	m_submission_queue.push(live_executor_detail::user_allocation_transfer{aid, ptr});

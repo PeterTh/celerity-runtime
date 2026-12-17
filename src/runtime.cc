@@ -144,6 +144,7 @@ namespace detail {
 		size_t m_num_local_devices = 0;
 
 		// track all instances of celerity::queue, celerity::buffer and celerity::host_object to sanity-check runtime destruction
+		bool m_queues_initialized = false;
 		size_t m_num_live_queues = 0;
 		std::unordered_set<buffer_id> m_live_buffers;
 		std::unordered_set<host_object_id> m_live_host_objects;
@@ -353,8 +354,7 @@ namespace detail {
 			name_and_pin_and_order_this_thread(named_threads::thread_type::application);
 		}
 
-		const sycl_backend::configuration backend_config = {
-		    .per_device_submission_threads = m_cfg->should_use_backend_device_submission_threads(), .profiling = m_cfg->should_enable_device_profiling()};
+		const sycl_backend::configuration backend_config = {.per_device_submission_threads = m_cfg->should_use_backend_device_submission_threads()};
 		auto backend = make_sycl_backend(select_backend(sycl_backend_enumerator{}, devices), devices, backend_config);
 		const auto system = backend->get_system_info(); // backend is about to be moved
 
@@ -610,6 +610,10 @@ namespace detail {
 
 	void runtime::impl::create_queue() {
 		require_call_from_application_thread();
+		if(!m_queues_initialized) {
+			m_exec->init_backend(m_cfg->should_enable_device_profiling());
+			m_queues_initialized = true;
+		}
 		++m_num_live_queues;
 	}
 
