@@ -228,7 +228,12 @@ void scheduler_impl::process_task_queue_event(const task_event& evt) {
 			    // If there are multiple commands, the shutdown epoch must come last. m_iggen.delegate must be considered dangling after receiving
 			    // the corresponding instruction, as runtime will begin destroying the executor after it has observed the epoch to be reached.
 			    assert(!shutdown_epoch_created);
-			    if(tsk.get_type() == task_type::epoch && tsk.get_epoch_action() == epoch_action::shutdown) { shutdown_epoch_created = tsk.get_id(); }
+			    if(tsk.get_type() == task_type::epoch && tsk.get_epoch_action() == epoch_action::shutdown) {
+				    shutdown_epoch_created = tsk.get_id();
+				    // The instruction generator still has its delegate for the final flush. Never report idle/busy transitions afterwards,
+				    // as the executor may already be gone when we process the epoch completion notification.
+				    dlg = nullptr;
+			    }
 
 			    std::optional<instruction_graph_generator::scheduling_hint> hint;
 			    if(lookahead != experimental::lookahead::none) { hint = iggen.anticipate(*cmd); }

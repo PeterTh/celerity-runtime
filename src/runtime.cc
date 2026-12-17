@@ -587,14 +587,14 @@ namespace detail {
 
 	void runtime::impl::on_scheduler_idle() {
 		CELERITY_TRACE("Scheduler is idle");
-		// The executor may have already been destroyed if we are currently shutting down
-		if(m_exec != nullptr) { m_exec->notify_scheduler_idle(true); }
+		assert(m_exec != nullptr);
+		m_exec->notify_scheduler_idle(true);
 	}
 
 	void runtime::impl::on_scheduler_busy() {
 		CELERITY_TRACE("Scheduler is busy");
-		// The executor may have already been destroyed if we are currently shutting down
-		if(m_exec != nullptr) { m_exec->notify_scheduler_idle(false); }
+		assert(m_exec != nullptr);
+		m_exec->notify_scheduler_idle(false);
 	}
 
 	// executor::delegate
