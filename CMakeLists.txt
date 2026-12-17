@@ -294,6 +294,7 @@ set(SOURCES
   src/out_of_order_engine.cc
   src/print_graph.cc
   src/profiling.cc
+  src/profiling_aggregation.cc
   src/profiling_session.cc
   src/recorders.cc
   src/receive_arbiter.cc

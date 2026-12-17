@@ -76,7 +76,45 @@ struct event_profile : event_timestamps<std::optional<std::chrono::nanoseconds>>
 	std::vector<kernel_profile> kernels;          ///< In instruction generation order, independent of completion order.
 };
 
-struct aggregated_event;
+/// A timestamp or interval on each participating node. All statistics skip missing values and are empty if no node has a value.
+class aggregate_timestamp {
+  public:
+	using duration = std::chrono::nanoseconds;
+	using average_duration = std::chrono::duration<double, std::nano>;
+
+	/// Indexed by node id, including empty entries for nodes on which this stage did not occur.
+	/// Shared clock readings are on the calibrated timeline. Local readings are offsets from the node's submit (host) or command_submit (device).
+	const std::vector<std::optional<duration>>& values() const { return m_values; }
+
+	size_t count() const;
+	std::optional<duration> first() const;
+	std::optional<duration> last() const;
+	std::optional<average_duration> mean() const;
+	std::optional<average_duration> median() const;
+
+	/// Subtract the original readings on each node where both stages occurred, including across different submissions.
+	/// Throws std::invalid_argument if the clocks or node counts do not match.
+	aggregate_timestamp operator-(const aggregate_timestamp& earlier) const;
+
+  private:
+	friend struct aggregated_event;
+	enum class domain { shared, local_host, local_device, interval };
+	domain m_domain = domain::interval;
+	std::vector<std::optional<duration>> m_values;
+	std::vector<std::optional<duration>> m_local_readings;
+};
+
+/// Measurements from one submission on all nodes.
+struct aggregated_event : event_timestamps<aggregate_timestamp> {
+	/// Build statistics from completed profiles in node order, as returned by aggregate_event.
+	explicit aggregated_event(std::vector<event_profile> profiles);
+
+	/// Original profiles in node order, including each individual kernel launch and calibration.
+	const std::vector<event_profile>& profiles() const { return m_profiles; }
+
+  private:
+	std::vector<event_profile> m_profiles;
+};
 
 /// A copyable handle to a single submission. Destruction never waits for the submission.
 class local_event {
@@ -96,6 +134,10 @@ class local_event {
 
 	std::shared_ptr<detail::submission_profile> m_profile;
 };
+
+/// Collectively obtain a completed profile on all nodes. Call on the application thread for the same submission on every node.
+/// This can flush scheduler lookahead and waits for the selected submission without inserting a queue-wide synchronization.
+[[nodiscard]] aggregated_event aggregate_event(const local_event& event);
 
 /// Collectively resample the shared clocks. Existing submissions retain their original calibration.
 void recalibrate_profiling_clocks(queue& q);

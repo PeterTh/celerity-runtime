@@ -767,6 +767,10 @@ namespace detail {
 
 	std::shared_ptr<submission_profile> runtime::begin_profiling() { return m_impl->get_profiling_session().begin_submission(); }
 
+	experimental::aggregated_event runtime::aggregate_event(const std::shared_ptr<submission_profile>& profile) {
+		return m_impl->get_profiling_session().aggregate(*this, profile);
+	}
+
 	void runtime::recalibrate_profiling_clocks() { m_impl->recalibrate_profiling_clocks(); }
 
 	task_id runtime::fence(buffer_access access, std::unique_ptr<task_promise> fence_promise) {

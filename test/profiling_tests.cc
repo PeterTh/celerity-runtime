@@ -3,10 +3,12 @@
 #include "test_utils.h"
 
 #include <chrono>
+#include <future>
 #include <memory>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 #include <libenvpp/env.hpp>
 
@@ -24,18 +26,19 @@ TEST_CASE_METHOD(test_utils::runtime_fixture, "ordinary queues do not expose pro
 	const auto event = q.submit([](handler& cgh) { cgh.host_task(on_master_node, [] {}); });
 	CHECK_FALSE(event.valid());
 	CHECK_THROWS_AS(event.try_get_profiling_info(), std::logic_error);
+	CHECK_THROWS_AS(cx::aggregate_event(event), std::logic_error);
 	CHECK_THROWS_AS(cx::recalibrate_profiling_clocks(q), std::logic_error);
 	CHECK_THROWS_AS(queue{enable_profiling{}}, std::logic_error);
 }
 
 TEST_CASE_METHOD(test_utils::runtime_fixture, "the first queue fixes the runtime's profiling settings", "[profiling]") {
 	SECTION("an ordinary queue fixes the setting even after its destruction") {
-		queue{};
+		{ queue initial; }
 		CHECK_THROWS_AS(queue{enable_profiling{}}, std::logic_error);
 	}
 	SECTION("a buffer may precede the first queue") {
 		buffer<int, 1> buf(1);
-		queue{enable_profiling{}, cx::profiling_clock::local};
+		{ queue initial{enable_profiling{}, cx::profiling_clock::local}; }
 		CHECK_THROWS_AS(queue{}, std::logic_error);
 		CHECK_THROWS_AS(queue{enable_profiling{}}, std::logic_error);
 		queue q{enable_profiling{}, cx::profiling_clock::local};
@@ -162,13 +165,15 @@ TEST_CASE_METHOD(test_utils::runtime_fixture, "a local event outlives the queue 
 
 TEST_CASE("native timestamps are queried once and only on demand", "[profiling]") {
 	struct counted_event : async_event_impl {
-		explicit counted_event(int& queries) : queries(queries) {}
+		explicit counted_event(int& queries, const bool fail = false) : queries(queries), fail(fail) {}
 		bool is_complete() override { return true; }
 		std::optional<kernel_timestamps> get_kernel_timestamps() override {
 			++queries;
+			if(fail) throw std::runtime_error("Native query failed");
 			return kernel_timestamps{{}, 42, 43, 45};
 		}
 		int& queries;
+		bool fail;
 	};
 
 	int queries = 0;
@@ -176,15 +181,21 @@ TEST_CASE("native timestamps are queried once and only on demand", "[profiling]"
 		profiling_clock_mapping mapping;
 		mapping.native_anchor = 44;
 		submission_profile profile(mapping, 0, {});
-		profile.kernels.push_back({0, make_async_event<counted_event>(queries)});
+		const bool fail = GENERATE(false, true);
+		profile.kernels.push_back({0, make_async_event<counted_event>(queries, fail)});
 		profile.all_batches_received = true;
 		profile.complete_if_ready();
 		CHECK(profile.is_ready());
 		CHECK(queries == 0);
 		SECTION("reading twice") {
-			CHECK(profile.get().command_submit == -2ns);
-			CHECK(profile.get().command_start == -1ns);
-			CHECK(profile.get().command_end == 1ns);
+			if(fail) {
+				CHECK_THROWS_AS(profile.get(), std::runtime_error);
+				CHECK_THROWS_AS(profile.get(), std::runtime_error);
+			} else {
+				CHECK(profile.get().command_submit == -2ns);
+				CHECK(profile.get().command_start == -1ns);
+				CHECK(profile.get().command_end == 1ns);
+			}
 			CHECK(queries == 1);
 			CHECK(profile.kernels.empty());
 			return;
@@ -192,6 +203,30 @@ TEST_CASE("native timestamps are queried once and only on demand", "[profiling]"
 		SECTION("discarding") {}
 	}
 	CHECK(queries == 0);
+}
+
+TEST_CASE_METHOD(test_utils::runtime_fixture, "event copies can be queried concurrently after graph pruning", "[profiling]") {
+	queue q{enable_profiling{}};
+	buffer<int, 1> buf(64);
+	const auto event = submit_write(q, buf);
+	q.wait();
+	submit_write(q, buf); // prunes the previous epoch
+	std::promise<void> start;
+	const auto gate = start.get_future().share();
+	const auto read = [event, gate] {
+		gate.wait();
+		return event.try_get_profiling_info().value();
+	};
+	auto a = std::async(std::launch::async, read);
+	auto b = std::async(std::launch::async, read);
+	start.set_value();
+	const auto first = a.get();
+	const auto second = b.get();
+	REQUIRE_FALSE(first.kernels.empty());
+	CHECK(first.command_submit == second.command_submit);
+	CHECK(first.command_start == second.command_start);
+	CHECK(first.command_end == second.command_end);
+	CHECK(first.complete == second.complete);
 }
 
 TEST_CASE("completion requires the final instruction batch even on an idle node", "[profiling]") {
@@ -203,6 +238,137 @@ TEST_CASE("completion requires the final instruction batch even on an idle node"
 	CHECK(profile->is_ready());
 	CHECK(profile->get().complete >= profile->get().submit);
 	CHECK(profiler.empty());
+}
+
+TEST_CASE("aggregate timestamps preserve node positions and skip absent stages", "[profiling]") {
+	std::vector<cx::event_profile> profiles(4);
+	for(size_t i = 0; i < profiles.size(); ++i) {
+		profiles[i].node_id = i;
+		profiles[i].calibration.emplace();
+		profiles[i].submit = 10ns;
+	}
+	profiles[0].command_start = 13ns;
+	profiles[2].command_start = -4ns;
+	profiles[3].command_start = 0ns;
+	profiles[0].command_end = 17ns;
+	profiles[1].command_end = 22ns;
+	profiles[2].command_end = 2ns;
+	profiles[3].command_end = 6ns;
+
+	const auto event = cx::aggregated_event(profiles);
+	CHECK(event.command_start.values() == std::vector<std::optional<std::chrono::nanoseconds>>{13ns, std::nullopt, -4ns, 0ns});
+	CHECK(event.command_start.count() == 3);
+	CHECK(event.command_start.first() == -4ns);
+	CHECK(event.command_start.last() == 13ns);
+	CHECK(event.command_start.mean() == 3ns);
+	CHECK(event.command_start.median() == 0ns);
+	CHECK(event.command_end.count() == 4);
+	CHECK(event.command_end.mean()->count() == 11.75);
+	CHECK(event.command_end.median()->count() == 11.5);
+	CHECK(event.copy_end.count() == 0);
+	CHECK_FALSE(event.copy_end.first());
+	CHECK_FALSE(event.copy_end.last());
+	CHECK_FALSE(event.copy_end.mean());
+	CHECK_FALSE(event.copy_end.median());
+
+	const auto duration = event.command_end - event.command_start;
+	CHECK(duration.count() == 3);
+	CHECK(duration.first() == 4ns);
+	CHECK(duration.last() == 6ns);
+	CHECK(duration.median() == 6ns);
+	CHECK_FALSE(duration.values()[1]);
+	CHECK((event.command_start - event.submit).first() == -14ns);
+	profiles.pop_back();
+	CHECK_THROWS_AS(event.command_start - cx::aggregated_event(profiles).submit, std::invalid_argument);
+	profiles[0].task_id = 1;
+	CHECK_THROWS_AS(cx::aggregated_event{profiles}, std::invalid_argument);
+}
+
+TEST_CASE("local clock statistics use per-node origins but differences compare original readings", "[profiling]") {
+	std::vector<cx::event_profile> profiles(3);
+	for(size_t i = 0; i < profiles.size(); ++i) {
+		profiles[i].node_id = i;
+		profiles[i].submit = 100ns * (i + 1);
+		profiles[i].complete = *profiles[i].submit + 20ns;
+		profiles[i].command_submit = 1s * (i + 1);
+		profiles[i].command_start = *profiles[i].command_submit + 1ns;
+	}
+	profiles[0].command_start.reset();
+	const auto first = cx::aggregated_event(profiles);
+	CHECK(first.submit.last() == 0ns);
+	CHECK(first.complete.mean() == 20ns);
+	CHECK(first.command_submit.first() == 0ns);
+	CHECK(first.command_start.median() == 1ns);
+	CHECK(first.profiles()[1].command_start == 2s + 1ns);
+	CHECK_THROWS_AS(first.command_start - first.submit, std::invalid_argument);
+
+	for(auto& p : profiles) {
+		++p.task_id;
+		*p.submit += 33ns;
+		*p.command_submit += 100ns;
+		p.command_start = *p.command_submit + 2ns;
+	}
+	profiles[2].command_start.reset();
+	const auto second = cx::aggregated_event(profiles);
+	CHECK((second.submit - first.submit).mean() == 33ns);
+	const auto intervals = second.command_start - first.command_start;
+	CHECK(intervals.count() == 1);
+	CHECK(intervals.values()[1] == 101ns);
+	CHECK((first.command_start - second.command_start).first() == -101ns);
+}
+
+TEST_CASE_METHOD(test_utils::runtime_fixture, "aggregation flushes lookahead without waiting for later work or inserting an epoch", "[profiling]") {
+	std::promise<void> release;
+	auto gate = release.get_future();
+	queue q{enable_profiling{}};
+	cx::set_lookahead(q, cx::lookahead::infinite);
+	q.wait();
+	const auto epoch = runtime_testspy::get_latest_epoch_reached(runtime::get_instance());
+	CHECK_THROWS_AS(cx::aggregate_event({}), std::logic_error);
+
+	buffer<int, 1> buf(64);
+	const auto write = submit_write(q, buf);
+	CHECK_FALSE(write.try_get_profiling_info());
+	const auto blocked = q.submit([&](handler& cgh) {
+		accessor r{buf, cgh, access::all{}, read_only_host_task};
+		cgh.host_task(on_master_node, [=, &gate] {
+			(void)r;
+			gate.wait_for(5s); // finite to avoid hanging on regression
+		});
+	});
+
+	const auto writer = cx::aggregate_event(write);
+	const auto premature = blocked.try_get_profiling_info();
+	release.set_value();
+	CHECK_FALSE(premature);
+	CHECK(runtime_testspy::get_latest_epoch_reached(runtime::get_instance()) == epoch);
+	REQUIRE(writer.profiles().size() == 1);
+	CHECK(writer.command_submit.count() == 1);
+	CHECK(writer.complete.first() == write.try_get_profiling_info()->complete);
+	const auto reader = cx::aggregate_event(blocked);
+	CHECK(reader.host_task_end.count() == 1);
+	CHECK(reader.host_task_start.first() >= writer.kernel_submit_end.first());
+	CHECK(runtime_testspy::get_latest_epoch_reached(runtime::get_instance()) == epoch);
+}
+
+TEST_CASE_METHOD(test_utils::runtime_fixture, "events retain the calibration in effect when submitted", "[profiling]") {
+	queue q{enable_profiling{}};
+	cx::set_lookahead(q, cx::lookahead::infinite);
+	buffer<int, 1> buf(128);
+	const auto old = submit_write(q, buf);
+	cx::recalibrate_profiling_clocks(q);
+	const auto recent = submit_write(q, buf);
+	const auto second = cx::aggregate_event(recent);
+	const auto first = cx::aggregate_event(old);
+	const auto& p = first.profiles()[0];
+	const auto& r = second.profiles()[0];
+	REQUIRE(p.calibration);
+	REQUIRE(r.calibration);
+	CHECK(p.calibration->host_origin == r.calibration->host_origin);
+	CHECK(*r.submit - r.calibration->age >= *p.submit);
+	CHECK(*p.submit - p.calibration->age <= *p.submit);
+	CHECK((second.submit - first.submit).first() >= 0ns);
+	CHECK(cx::aggregate_event(old).command_end.first() == first.command_end.first());
 }
 
 } // namespace celerity::detail

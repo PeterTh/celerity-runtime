@@ -42,6 +42,8 @@ namespace detail {
 
 		std::shared_ptr<submission_profile> begin_profiling();
 
+		experimental::aggregated_event aggregate_event(const std::shared_ptr<submission_profile>& profile);
+
 		void recalibrate_profiling_clocks();
 
 		task_id fence(buffer_access access, std::unique_ptr<task_promise> fence_promise);

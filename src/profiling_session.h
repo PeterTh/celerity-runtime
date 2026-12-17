@@ -18,6 +18,8 @@
 
 namespace celerity::detail {
 
+class runtime;
+
 /// Application-thread state, created only for profiling. The communicator is disjoint from executor traffic and user collectives.
 class profiling_session {
   public:
@@ -30,6 +32,7 @@ class profiling_session {
 
 	experimental::profiling_clock get_mode() const { return m_mode; }
 	std::shared_ptr<submission_profile> begin_submission() const;
+	experimental::aggregated_event aggregate(runtime& rt, const std::shared_ptr<submission_profile>& profile) const;
 	void recalibrate(const std::vector<sycl::device>& devices);
 
   private:
