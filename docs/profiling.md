@@ -37,8 +37,12 @@ int main() {
 ```
 
 The first queue fixes the setting and clock mode for the lifetime of the runtime, even if a buffer or
-`celerity::runtime::init` initialized it earlier. Construct corresponding queues with the same settings on every
-node. Creating a conflicting queue throws `std::logic_error`, even after all earlier queues have been destroyed.
+`celerity::runtime::init` initialized it earlier. A later queue with conflicting settings throws
+`std::logic_error`, even after all earlier queues have been destroyed.
+
+**Enable profiling on every node or on none of them.** Creating the first profiled queue is collective,
+including in local clock mode. Enabling profiling on only some nodes can deadlock. When all nodes enable
+profiling, the runtime checks that they selected the same clock mode.
 Profiling requires `sycl::aspect::queue_profiling` on all selected devices and is unavailable in dry runs.
 
 An ordinary `celerity::queue` returns an empty `cx::local_event` from `submit`. Its `valid()` returns false.
@@ -64,8 +68,9 @@ if(auto profile = event.try_get_profiling_info()) {
 or communicates with other nodes. Polling alone can therefore stall with scheduler lookahead. Collect results
 after a natural synchronization point or use `aggregate_event` when you need to wait for a particular submission.
 
-The first successful query reads the completed SYCL events and caches their timestamps across handle copies.
-Each query returns a copy of the `cx::event_profile`. A native query failure is reported to the caller.
+The first query after completion reads the SYCL events and caches their timestamps across handle copies.
+Concurrent readers share this work. Each successful query returns a copy of the `cx::event_profile`.
+A native query failure is cached and reported to each caller.
 Retaining an unread event keeps one backend event per launch alive. Sample a few submissions or consume
 results periodically to bound memory use. Trace logging and full Tracy instrumentation can also read native timings.
 
@@ -140,7 +145,8 @@ and the narrowest host submission interval for its backend clock. Calibration ca
 the queue outside the timed region.
 
 `profile.calibration` records the calibration age at submission and estimated `host_uncertainty` and
-`device_uncertainty`. The latter includes the host estimate. These estimates describe the sampling intervals.
+`device_uncertainty`. The host estimate is half the shortest round trip to node zero, or zero on node zero.
+The device estimate adds half the narrowest host submission interval. These estimates describe the sampling intervals.
 Clock drift, timer resolution and implementation-specific timestamp behavior can cause further error.
 Small apparent inversions are preserved. Add `host_origin` to a host timestamp to recover the original
 steady-clock reading. To refresh the estimates, call `cx::recalibrate_profiling_clocks(q)` collectively on the
