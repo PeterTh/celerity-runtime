@@ -73,16 +73,25 @@ const experimental::event_profile& submission_profile::get() {
 			data.kernels.reserve(kernels.size());
 			for(const auto& kernel : kernels) {
 				const auto times = kernel.event.get_kernel_timestamps();
-				if(!times) { throw std::runtime_error("Missing native timestamps for a profiled kernel."); }
-				const auto& launch =
-				    data.kernels.emplace_back(experimental::kernel_profile{kernel.device, data.kernels.size(), mapping.from_host(times->submission.begin),
-				        mapping.from_host(times->submission.end), mapping.from_device(times->command_submit), mapping.from_device(times->command_start),
-				        mapping.from_device(times->command_end), times->command_submit, times->command_start, times->command_end});
+				if(!times) { throw std::runtime_error("Missing timestamps for a profiled kernel."); }
+				auto& launch = data.kernels.emplace_back();
+				launch.device_id = kernel.device;
+				launch.launch_index = data.kernels.size() - 1;
+				launch.kernel_submit_begin = mapping.from_host(times->submission.begin);
+				launch.kernel_submit_end = mapping.from_host(times->submission.end);
 				record_first(data.kernel_submit_begin, launch.kernel_submit_begin);
 				record_last(data.kernel_submit_end, launch.kernel_submit_end);
-				record_first(data.command_submit, launch.command_submit);
-				record_first(data.command_start, launch.command_start);
-				record_last(data.command_end, launch.command_end);
+				if(const auto& device = times->device) { // absent on devices that cannot profile their queues
+					launch.command_submit = mapping.from_device(device->command_submit);
+					launch.command_start = mapping.from_device(device->command_start);
+					launch.command_end = mapping.from_device(device->command_end);
+					launch.raw_command_submit = device->command_submit;
+					launch.raw_command_start = device->command_start;
+					launch.raw_command_end = device->command_end;
+					record_first(data.command_submit, *launch.command_submit);
+					record_first(data.command_start, *launch.command_start);
+					record_last(data.command_end, *launch.command_end);
+				}
 			}
 		} catch(...) { m_error = std::current_exception(); }
 		kernels.clear();

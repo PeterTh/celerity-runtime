@@ -47,27 +47,34 @@ std::optional<std::chrono::nanoseconds> sycl_event::get_native_execution_time() 
 // Only profiled kernels need the submission interval and the native timestamp cache. Copies can span several SYCL events.
 class profiled_kernel_event final : public async_event_impl {
   public:
-	profiled_kernel_event(sycl::event event, const host_time_interval submission) : m_event(std::move(event)), m_submission(submission) {}
+	/// `device_profiling` states whether the event stems from a queue with profiling enabled, which not every device supports.
+	profiled_kernel_event(sycl::event event, const host_time_interval submission, const bool device_profiling)
+	    : m_event(std::move(event)), m_submission(submission), m_device_profiling(device_profiling) {}
 
 	bool is_complete() override { return m_event.get_info<sycl::info::event::command_execution_status>() == sycl::info::event_command_status::complete; }
 
 	std::optional<kernel_timestamps> get_kernel_timestamps() override {
 		if(!m_timestamps) {
-			m_timestamps = kernel_timestamps{m_submission, m_event.get_profiling_info<sycl::info::event_profiling::command_submit>(),
-			    m_event.get_profiling_info<sycl::info::event_profiling::command_start>(),
-			    m_event.get_profiling_info<sycl::info::event_profiling::command_end>()};
+			m_timestamps = kernel_timestamps{m_submission, std::nullopt};
+			if(m_device_profiling) {
+				m_timestamps->device = kernel_timestamps::device_times{m_event.get_profiling_info<sycl::info::event_profiling::command_submit>(),
+				    m_event.get_profiling_info<sycl::info::event_profiling::command_start>(),
+				    m_event.get_profiling_info<sycl::info::event_profiling::command_end>()};
+			}
 		}
 		return m_timestamps;
 	}
 
 	std::optional<std::chrono::nanoseconds> get_native_execution_time() override {
-		const auto times = *get_kernel_timestamps();
-		return std::chrono::nanoseconds(times.command_end - times.command_start);
+		const auto device = get_kernel_timestamps()->device;
+		if(!device) return std::nullopt;
+		return std::chrono::nanoseconds(device->command_end - device->command_start);
 	}
 
   private:
 	sycl::event m_event;
 	host_time_interval m_submission;
+	bool m_device_profiling;
 	std::optional<kernel_timestamps> m_timestamps;
 };
 
@@ -149,6 +156,7 @@ struct sycl_backend::impl {
 		std::vector<sycl::queue> queues;
 		std::optional<detail::thread_queue> submission_thread;
 		std::atomic_flag active_async_error_check; // since c++20 atomic_flag is set to clear by default (false)
+		bool profiling = false;                    ///< profiling is configured and the device supports it
 
 		device_state() = default;
 		explicit device_state(const sycl::device& dev) : sycl_device(dev), sycl_context(sycl_device) {}
@@ -185,6 +193,8 @@ struct sycl_backend::impl {
 		system.memories[host_memory_id].copy_peers.set(user_memory_id);
 		system.memories[user_memory_id].copy_peers.set(host_memory_id);
 		for(device_id did = 0; did < devices.size(); ++did) {
+			// Requesting profiling from a queue whose device lacks this aspect is an error in SYCL, so such devices run without native timing.
+			this->devices[did].profiling = config.profiling && devices[did].has(sycl::aspect::queue_profiling);
 			const memory_id mid = first_device_memory_id + did;
 			system.devices[did].native_memory = mid;
 			system.memories[mid].copy_peers.set(mid);
@@ -204,7 +214,7 @@ struct sycl_backend::impl {
 		auto& device = devices[did];
 		assert(lane <= device.queues.size());
 		if(lane == device.queues.size()) {
-			const auto properties = config.profiling ? sycl::property_list{sycl::property::queue::enable_profiling{}, sycl::property::queue::in_order{}}
+			const auto properties = device.profiling ? sycl::property_list{sycl::property::queue::enable_profiling{}, sycl::property::queue::in_order{}}
 			                                         : sycl::property_list{sycl::property::queue::in_order{}};
 			device.queues.emplace_back(device.sycl_device, sycl::async_handler(sycl_backend_detail::report_errors), properties);
 		}
@@ -318,7 +328,9 @@ async_event sycl_backend::enqueue_device_kernel(const device_id device, const si
 		});
 		if(m_impl->config.profiling) { submission.end = std::chrono::steady_clock::now(); }
 		sycl_backend_detail::flush(queue);
-		if(m_impl->config.profiling) { return make_async_event<sycl_backend_detail::profiled_kernel_event>(std::move(event), submission); }
+		if(m_impl->config.profiling) {
+			return make_async_event<sycl_backend_detail::profiled_kernel_event>(std::move(event), submission, m_impl->devices[device].profiling);
+		}
 		return make_async_event<sycl_backend_detail::sycl_event>(std::move(event), false);
 	});
 }
@@ -373,7 +385,7 @@ async_event celerity::detail::sycl_backend::enqueue_device_work(
 	return async_event;
 }
 
-bool sycl_backend::is_profiling_enabled() const { return m_impl->config.profiling; }
+bool sycl_backend::is_profiling_enabled(const device_id device) const { return m_impl->devices[device].profiling; }
 
 std::vector<sycl_backend_type> sycl_backend_enumerator::compatible_backends(const sycl::device& device) const {
 	std::vector<backend_type> backends{backend_type::generic};

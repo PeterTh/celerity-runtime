@@ -422,7 +422,10 @@ TEST_CASE("backends report execution time iff profiling is enabled", "[backend]"
 		CHECK(times.has_value() == enable_profiling);
 		if(times) {
 			CHECK(times->submission.begin <= times->submission.end);
-			CHECK(event.get_native_execution_time() == std::chrono::nanoseconds(times->command_end - times->command_start));
+			// All devices used for testing can profile their queues.
+			REQUIRE(times->device.has_value());
+			CHECK(times->device->command_submit <= times->device->command_start);
+			CHECK(event.get_native_execution_time() == std::chrono::nanoseconds(times->device->command_end - times->device->command_start));
 		}
 	}
 

@@ -326,7 +326,6 @@ namespace detail {
 #endif
 
 		verify_collective_profiling_request(profiling);
-		if(profiling.has_value() && m_cfg->is_dry_run()) { throw std::runtime_error("Submission profiling is unavailable in dry runs."); }
 
 		host_config host_cfg;
 		if(m_cfg->is_dry_run()) {
@@ -388,7 +387,11 @@ namespace detail {
 		const auto system = backend->get_system_info(); // backend is about to be moved
 
 		// Calibrate before starting the executor and scheduler threads, which a constructor that throws could not shut down again.
-		if(profiling.has_value()) { m_profiling = std::make_unique<profiling_session>(*profiling, m_local_nid, m_num_nodes, devices); }
+		// A dry run consists of this process only and never launches a kernel, however many nodes it simulates.
+		if(profiling.has_value()) {
+			m_profiling = m_cfg->is_dry_run() ? std::make_unique<profiling_session>(*profiling, m_local_nid, 1, std::vector<sycl::device>{})
+			                                  : std::make_unique<profiling_session>(*profiling, m_local_nid, m_num_nodes, devices);
+		}
 
 		if(m_cfg->is_dry_run()) {
 			m_exec = std::make_unique<dry_run_executor>(static_cast<executor::delegate*>(this));
@@ -663,7 +666,7 @@ namespace detail {
 		return *m_profiling;
 	}
 
-	void runtime::impl::recalibrate_profiling_clocks() { get_profiling_session().recalibrate(m_devices); }
+	void runtime::impl::recalibrate_profiling_clocks() { get_profiling_session().recalibrate(is_dry_run() ? std::vector<sycl::device>{} : m_devices); }
 
 	void runtime::impl::destroy_queue() {
 		require_call_from_application_thread();

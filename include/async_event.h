@@ -17,10 +17,14 @@ struct host_time_interval {
 };
 
 struct kernel_timestamps {
+	struct device_times {
+		uint64_t command_submit;
+		uint64_t command_start;
+		uint64_t command_end;
+	};
+
 	host_time_interval submission;
-	uint64_t command_submit;
-	uint64_t command_start;
-	uint64_t command_end;
+	std::optional<device_times> device; ///< Empty if the device does not provide SYCL profiling information.
 };
 
 /// Abstract base class for `async_event` implementations.

@@ -44,7 +44,9 @@ clock mode are fixed. A later call that asks for anything else throws `std::logi
 
 **Make the same call on every node, or on none of them.** The runtime compares the requests of all nodes
 when it starts and throws `std::logic_error` on every node if they differ.
-Profiling requires `sycl::aspect::queue_profiling` on all selected devices and is unavailable in dry runs.
+A profile contains what the system can measure. Kernels on a device without `sycl::aspect::queue_profiling`
+report their host-side submission but no device timestamps, and the runtime logs a warning at startup.
+A dry run profiles the scheduling of its single process and reports no execution.
 
 Without the call, `submit` returns an empty `cx::local_event`. Its `valid()` returns false.
 Querying or aggregating an empty event throws `std::logic_error`. Diagnostic settings such as

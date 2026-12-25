@@ -27,6 +27,9 @@ enum class profiling_clock { shared, local };
 /// Profile every submission of the Celerity runtime. Profiling is a property of the runtime, so call this on every node before the runtime starts:
 /// before `runtime::init` and before constructing the first buffer, queue or host object. Starting the runtime then calibrates shared clocks.
 /// Repeating the call for a running runtime with the same clock has no effect. Any other call after startup throws std::logic_error.
+///
+/// Profiles contain what the system can measure. A device without `sycl::aspect::queue_profiling` reports no device timestamps, and a dry run
+/// reports the scheduling of its single process but no execution.
 void enable_profiling(profiling_clock clock = profiling_clock::shared);
 
 /// Tags readings of the host's steady clock. This is only a tag for std::chrono::time_point and cannot be read like a clock.
@@ -89,15 +92,16 @@ struct event_timestamps {
 	HostTimestamp complete;
 };
 
-/// One local device launch. Preserve the unmodified SYCL timestamps even when using a shared clock.
+/// One local device launch. The command timestamps are empty, and the raw values zero, if the device lacks `sycl::aspect::queue_profiling`.
+/// The raw values preserve the unmodified SYCL timestamps even when using a shared clock.
 struct kernel_profile {
 	size_t device_id;
 	size_t launch_index;
 	host_timestamp kernel_submit_begin;
 	host_timestamp kernel_submit_end;
-	device_timestamp command_submit;
-	device_timestamp command_start;
-	device_timestamp command_end;
+	std::optional<device_timestamp> command_submit;
+	std::optional<device_timestamp> command_start;
+	std::optional<device_timestamp> command_end;
 	uint64_t raw_command_submit;
 	uint64_t raw_command_start;
 	uint64_t raw_command_end;

@@ -1,5 +1,6 @@
 #include "profiling_session.h"
 
+#include "log.h"
 #include "profiling.h"
 #include "submission_profile.h"
 #include "version.h"
@@ -32,9 +33,11 @@ namespace {
 
 	// The SYCL specification puts command_submit inside the host call to submit. In practice it can precede the end of the command group function.
 	// All selected devices on a node share a backend and therefore a timebase. Use the tightest bracket across devices to preserve native differences.
+	// Devices that cannot profile their queues do not report device timestamps and need no mapping.
 	void sample_devices(const std::vector<sycl::device>& devices, profiling_clock_mapping& mapping) {
 		ns shortest = ns::max();
 		for(const auto& device : devices) {
+			if(!device.has(sycl::aspect::queue_profiling)) continue;
 			sycl::queue q(device, sycl::property_list{sycl::property::queue::in_order{}, sycl::property::queue::enable_profiling{}});
 			const auto marker = [&] { return q.submit([](sycl::handler& cgh) { cgh.single_task([] {}); }); };
 			marker().wait_and_throw(); // exclude first-launch overhead
@@ -51,7 +54,7 @@ namespace {
 				}
 			}
 		}
-		mapping.calibration->device_uncertainty = mapping.calibration->host_uncertainty + (shortest + ns{1}) / 2;
+		mapping.calibration->device_uncertainty = mapping.calibration->host_uncertainty + (shortest == ns::max() ? ns::zero() : (shortest + ns{1}) / 2);
 	}
 
 #if CELERITY_ENABLE_MPI
@@ -91,14 +94,12 @@ profiling_session::profiling_session(
 #if CELERITY_ENABLE_MPI
 	if(num_nodes > 1) { m_communicator = std::make_unique<mpi_communicator>(collective_clone_from, MPI_COMM_WORLD); }
 #endif
-	const bool supported = std::all_of(devices.begin(), devices.end(), [](const auto& device) { return device.has(sycl::aspect::queue_profiling); });
-	constexpr int shared = 1;
-	constexpr int local = 2;
-	constexpr int unsupported = 4;
-	const int clock_flag = mode == experimental::profiling_clock::shared ? shared : local;
-	const int flags = collective_flags(supported ? clock_flag : unsupported);
-	if((flags & unsupported) != 0) { throw std::runtime_error("Submission profiling requires sycl::aspect::queue_profiling on every selected device."); }
-	if(flags == (shared | local)) { throw std::logic_error("All nodes must select the same profiling clock."); }
+	for(size_t did = 0; did < devices.size(); ++did) {
+		if(!devices[did].has(sycl::aspect::queue_profiling)) {
+			CELERITY_WARN("Device D{} does not support sycl::aspect::queue_profiling. Profiles will not contain device timestamps for its kernels.", did);
+		}
+	}
+	// The runtime has verified that all nodes selected the same clock, so they all take part in the collective calibration.
 	if(mode == experimental::profiling_clock::shared) { recalibrate(devices); }
 }
 

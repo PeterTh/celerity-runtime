@@ -219,12 +219,12 @@ namespace experimental {
 		// produces for a submission with device timestamps) fall back to the calibrated value.
 		const auto device_reading = [](const auto raw_member, const bool latest) {
 			return [=](const event_profile& p, const device_timestamp value) {
-				if(p.kernels.empty()) return value.time_since_epoch();
-				auto raw = p.kernels.front().*raw_member;
+				std::optional<uint64_t> raw;
 				for(const auto& k : p.kernels) {
-					raw = latest ? std::max(raw, k.*raw_member) : std::min(raw, k.*raw_member);
+					if(!k.command_start) continue; // the device does not report timestamps
+					if(!raw || (latest ? k.*raw_member > *raw : k.*raw_member < *raw)) { raw = k.*raw_member; }
 				}
-				return ns(static_cast<ns::rep>(raw));
+				return raw ? ns(static_cast<ns::rep>(*raw)) : value.time_since_epoch();
 			};
 		};
 		static_assert(device_fields.size() == 3, "add the reading of the new device timestamp below");
@@ -255,8 +255,8 @@ namespace detail {
 	namespace {
 
 		// Use explicit fixed-width words, never the object representation of optional, chrono, or vector.
-		// Task and node ids are already known from the collective. Each launch has nine words, in launch index order.
-		constexpr size_t words_per_kernel = 9;
+		// Task and node ids are already known from the collective. Each launch has ten words, in launch index order.
+		constexpr size_t words_per_kernel = 10;
 
 		std::vector<uint64_t> pack_profile(const experimental::event_profile& profile) {
 			static_assert(host_fields.size() + device_fields.size() <= 64);
@@ -287,9 +287,10 @@ namespace detail {
 				words.push_back(k.device_id);
 				pack_time(k.kernel_submit_begin);
 				pack_time(k.kernel_submit_end);
-				pack_time(k.command_submit);
-				pack_time(k.command_start);
-				pack_time(k.command_end);
+				words.push_back(k.command_start.has_value() ? 1 : 0); // device timestamps are all present or all absent
+				pack_time(k.command_submit.value_or(device_timestamp{}));
+				pack_time(k.command_start.value_or(device_timestamp{}));
+				pack_time(k.command_end.value_or(device_timestamp{}));
 				words.push_back(k.raw_command_submit);
 				words.push_back(k.raw_command_start);
 				words.push_back(k.raw_command_end);
@@ -325,8 +326,21 @@ namespace detail {
 			assert(words.size() % words_per_kernel == 0);
 			profile.kernels.reserve(words.size() / words_per_kernel);
 			while(!words.empty()) {
-				profile.kernels.push_back({static_cast<size_t>(unpack()), profile.kernels.size(), unpack_host(), unpack_host(), unpack_device(),
-				    unpack_device(), unpack_device(), unpack(), unpack(), unpack()});
+				auto& k = profile.kernels.emplace_back();
+				k.device_id = static_cast<size_t>(unpack());
+				k.launch_index = profile.kernels.size() - 1;
+				k.kernel_submit_begin = unpack_host();
+				k.kernel_submit_end = unpack_host();
+				const bool has_device_times = unpack() != 0;
+				const std::array device_times{unpack_device(), unpack_device(), unpack_device()};
+				if(has_device_times) {
+					k.command_submit = device_times[0];
+					k.command_start = device_times[1];
+					k.command_end = device_times[2];
+				}
+				k.raw_command_submit = unpack();
+				k.raw_command_start = unpack();
+				k.raw_command_end = unpack();
 			}
 			return profile;
 		}

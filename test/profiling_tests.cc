@@ -14,6 +14,10 @@
 #include <catch2/catch_approx.hpp>
 #include <libenvpp/env.hpp>
 
+#if CELERITY_SYCL_IS_SIMSYCL
+#include <simsycl/system.hh>
+#endif
+
 
 namespace celerity::detail {
 
@@ -66,15 +70,6 @@ TEST_CASE_METHOD(test_utils::runtime_fixture, "profiling applies to every queue 
 	if(clock == cx::profiling_clock::local) { CHECK_THROWS_AS(cx::recalibrate_profiling_clocks(q), std::logic_error); }
 }
 
-TEST_CASE_METHOD(test_utils::runtime_fixture, "a dry run cannot provide execution timestamps", "[profiling]") {
-	test_utils::allow_max_log_level(log_level::warn);
-	const env::scoped_test_environment env("CELERITY_DRY_RUN_NODES", "2");
-	cx::enable_profiling();
-	CHECK_THROWS_AS(queue{}, std::runtime_error);
-	queue q; // the failed start consumed the request
-	CHECK_FALSE(submit_host_task(q).valid());
-}
-
 static cx::local_event submit_write(queue& q, buffer<int, 1>& buf, const size_t oversubscription = 1) {
 	return q.submit([&](handler& cgh) {
 		accessor w{buf, cgh, access::one_to_one{}, write_only, no_init};
@@ -93,6 +88,117 @@ static void check_build_timestamps(const cx::event_profile& p) {
 	CHECK(p.instruction_build_begin <= p.instruction_build_end);
 	CHECK(p.instruction_build_end <= p.complete);
 }
+
+TEST_CASE_METHOD(test_utils::runtime_fixture, "a dry run profiles scheduling without execution", "[profiling]") {
+	test_utils::allow_max_log_level(log_level::warn);
+	const env::scoped_test_environment env("CELERITY_DRY_RUN_NODES", "3");
+	const auto clock = GENERATE(cx::profiling_clock::shared, cx::profiling_clock::local);
+	cx::enable_profiling(clock);
+	queue q;
+	cx::set_lookahead(q, cx::lookahead::infinite);
+	buffer<int, 1> buf(64);
+	const auto write = submit_write(q, buf);
+	const auto read = q.submit([&](handler& cgh) {
+		accessor r{buf, cgh, access::all{}, read_only_host_task};
+		cgh.host_task(on_master_node, [=] { (void)r; });
+	});
+
+	const auto info = write.get_profiling_info();
+	check_build_timestamps(info);
+	CHECK(info.node_id == 0);
+	CHECK(info.calibration.has_value() == (clock == cx::profiling_clock::shared));
+	CHECK(info.kernels.empty());
+	CHECK_FALSE(info.kernel_submit_begin);
+	CHECK_FALSE(info.command_start);
+	CHECK_FALSE(info.transfer_begin);
+
+	// Only this process exists, however many nodes it simulates.
+	const auto all = cx::aggregate_events({read, write});
+	REQUIRE(all.size() == 2);
+	REQUIRE(all[0].profiles().size() == 1);
+	check_build_timestamps(all[0].profiles()[0]);
+	CHECK(all[0].host_task_start.num_readings() == 0);
+	CHECK((all[0].submit - all[1].submit).min() >= 0ns);
+	CHECK(all[1].complete.values()[0] == info.complete);
+	if(clock == cx::profiling_clock::shared) { CHECK_NOTHROW(cx::recalibrate_profiling_clocks(q)); }
+}
+
+#if CELERITY_SYCL_IS_SIMSYCL
+
+TEST_CASE_METHOD(test_utils::runtime_fixture, "devices without queue profiling report host timestamps only", "[profiling]") {
+	test_utils::allow_max_log_level(log_level::warn);
+	const struct restore_system {
+		restore_system() = default;
+		restore_system(const restore_system&) = delete;
+		restore_system(restore_system&&) = delete;
+		restore_system& operator=(const restore_system&) = delete;
+		restore_system& operator=(restore_system&&) = delete;
+		~restore_system() { simsycl::configure_system(simsycl::get_default_system_config()); }
+	} restore;
+
+	// Disable the aspect on a single device or on all of them.
+	const bool on_all_devices = GENERATE(false, true);
+	const auto clock = GENERATE(cx::profiling_clock::shared, cx::profiling_clock::local);
+	auto system = simsycl::get_default_system_config();
+	size_t num_disabled = 0;
+	for(auto& [id, device] : system.devices) {
+		if(!on_all_devices && num_disabled > 0) break;
+		std::erase(device.aspects, sycl::aspect::queue_profiling);
+		device.queue_profiling = false;
+		++num_disabled;
+	}
+	simsycl::configure_system(system);
+
+	const auto native_timing = GENERATE("on", "off");
+	const env::scoped_test_environment env("CELERITY_PROFILE_KERNEL", native_timing);
+	cx::enable_profiling(clock);
+	queue q;
+	const auto num_devices = runtime_testspy::get_num_local_devices(runtime::get_instance());
+	REQUIRE(num_devices == system.devices.size());
+	CHECK(test_utils::log_contains_substring(log_level::warn, "does not support sycl::aspect::queue_profiling"));
+
+	buffer<int, 1> buf(1024);
+	const auto first = submit_write(q, buf).get_profiling_info();
+	const auto second = submit_write(q, buf).get_profiling_info();
+	check_build_timestamps(first);
+	REQUIRE(first.kernels.size() == num_devices);
+	REQUIRE(second.kernels.size() == num_devices);
+	size_t num_without_device_times = 0;
+	for(size_t i = 0; i < num_devices; ++i) {
+		const auto& k = first.kernels[i];
+		CHECK(first.kernel_submit_begin <= k.kernel_submit_begin);
+		CHECK(k.kernel_submit_begin <= k.kernel_submit_end);
+		CHECK(k.kernel_submit_end <= first.complete);
+		CHECK(k.command_submit.has_value() == k.command_start.has_value());
+		CHECK(k.command_end.has_value() == k.command_start.has_value());
+		if(k.command_start) {
+			CHECK(first.command_start <= k.command_start);
+			CHECK(*k.command_end - *k.command_start == std::chrono::nanoseconds(k.raw_command_end - k.raw_command_start));
+		} else {
+			++num_without_device_times;
+			CHECK(k.raw_command_submit == 0);
+			CHECK(k.raw_command_start == 0);
+			CHECK(k.raw_command_end == 0);
+		}
+		// The same device reports the same kind of timestamps for every launch.
+		REQUIRE(second.kernels[i].device_id == k.device_id);
+		CHECK(second.kernels[i].command_start.has_value() == k.command_start.has_value());
+	}
+	CHECK(num_without_device_times == num_disabled);
+	CHECK(first.command_start.has_value() == (num_disabled < num_devices));
+	CHECK(first.command_end.has_value() == (num_disabled < num_devices));
+
+	const auto all = cx::aggregate_event(q.submit([&](handler& cgh) {
+		accessor w{buf, cgh, access::one_to_one{}, read_write};
+		cgh.parallel_for(buf.get_range(), [=](item<1> i) { w[i] += 1; });
+	}));
+	CHECK(all.kernel_submit_end.num_readings() == 1);
+	CHECK(all.command_end.num_readings() == (num_disabled < num_devices ? 1 : 0));
+	CHECK((all.command_end - all.command_start).num_readings() == all.command_end.num_readings());
+	if(clock == cx::profiling_clock::shared) { CHECK_NOTHROW(cx::recalibrate_profiling_clocks(q)); }
+}
+
+#endif // CELERITY_SYCL_IS_SIMSYCL
 
 TEST_CASE_METHOD(test_utils::runtime_fixture, "a local event outlives the queue and reports all device launches", "[profiling]") {
 	const auto threads = GENERATE("on", "off");
@@ -161,14 +267,17 @@ TEST_CASE_METHOD(test_utils::runtime_fixture, "a local event outlives the queue 
 		CHECK(info->kernel_submit_begin <= k.kernel_submit_begin);
 		CHECK(k.kernel_submit_begin <= k.kernel_submit_end);
 		CHECK(k.kernel_submit_end <= info->kernel_submit_end);
+		REQUIRE(k.command_submit);
+		REQUIRE(k.command_start);
+		REQUIRE(k.command_end);
 		CHECK(info->command_submit <= k.command_submit);
 		CHECK(info->command_start <= k.command_start);
 		CHECK(k.command_end <= info->command_end);
-		CHECK(k.command_end - k.command_start == std::chrono::nanoseconds(k.raw_command_end - k.raw_command_start));
+		CHECK(*k.command_end - *k.command_start == std::chrono::nanoseconds(k.raw_command_end - k.raw_command_start));
 		if(mode == cx::profiling_clock::local) {
-			CHECK(k.command_submit.time_since_epoch() == std::chrono::nanoseconds(k.raw_command_submit));
-			CHECK(k.command_start.time_since_epoch() == std::chrono::nanoseconds(k.raw_command_start));
-			CHECK(k.command_end.time_since_epoch() == std::chrono::nanoseconds(k.raw_command_end));
+			CHECK(k.command_submit->time_since_epoch() == std::chrono::nanoseconds(k.raw_command_submit));
+			CHECK(k.command_start->time_since_epoch() == std::chrono::nanoseconds(k.raw_command_start));
+			CHECK(k.command_end->time_since_epoch() == std::chrono::nanoseconds(k.raw_command_end));
 		}
 	}
 	const auto again = copy.try_get_profiling_info();
@@ -185,7 +294,7 @@ TEST_CASE("native timestamps are queried once and only on demand", "[profiling]"
 		std::optional<kernel_timestamps> get_kernel_timestamps() override {
 			++queries;
 			if(fail) throw std::runtime_error("Native query failed");
-			return kernel_timestamps{{}, 42, 43, 45};
+			return kernel_timestamps{{}, kernel_timestamps::device_times{42, 43, 45}};
 		}
 		int& queries;
 		bool fail;
