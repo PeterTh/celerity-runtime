@@ -42,20 +42,27 @@ int main() {
 		});
 	});
 
-	// Aggregate on every node, then print once. Every aggregate also contains the original node profiles.
-	const auto gathered = cx::aggregate_event(read);
-	const auto begin = cx::aggregate_event(first);
-	const auto end = cx::aggregate_event(last);
-	const auto local = last.try_get_profiling_info().value(); // guaranteed ready after aggregation
+	// Aggregate all three submissions in one exchange on every node, then print once. Every aggregate also contains the original node profiles.
+	const auto events = cx::aggregate_events({first, last, read});
+	const auto& begin = events[0];
+	const auto& end = events[1];
+	const auto& gathered = events[2];
+	const auto local = last.get_profiling_info(); // this node's part, complete after aggregation
 	if(local.node_id == 0) {
+		// Subtraction yields one interval per node, each measured by that node's own clock.
 		const auto elapsed = end.command_end - begin.command_end;
 		const auto transfers = gathered.transfer_end - gathered.transfer_begin;
+		// Host and device clocks differ. With the default shared clocks, a device timestamp can be placed on the host timeline as an estimate.
+		const auto retirement = end.complete - end.command_end.to_host_time();
 		std::cout << std::fixed << std::setprecision(2);
 		if(const auto median = elapsed.median()) {
 			std::cout << "Median time per iteration across " << elapsed.num_readings() << " nodes = " << microseconds(*median).count() / (iterations - 1)
 			          << " us\n";
 		}
 		if(const auto longest = transfers.max()) { std::cout << "Longest local transfer window = " << microseconds(*longest).count() << " us\n"; }
+		if(const auto longest = retirement.max()) {
+			std::cout << "Longest delay between the end of device execution and completion = " << microseconds(*longest).count() << " us\n";
+		}
 		std::cout << "Device launches on node 0 in the last iteration = " << local.kernels.size() << '\n';
 		if(sum != static_cast<int>(size) * iterations) { return EXIT_FAILURE; }
 	}

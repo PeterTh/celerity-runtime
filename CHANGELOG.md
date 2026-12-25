@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/)
 and this project adheres to [Semantic
 Versioning](http://semver.org/spec/v2.0.0.html).
 
+## [WIP]
+
+This release is WIP
+
+### Added
+
+- Add experimental profiling of queue submissions. After `experimental::enable_profiling()`, `queue::submit` returns a `local_event` that reports when each stage of the submission ran on this node, and `experimental::aggregate_event` collects these profiles from all nodes
+
 ## [0.7.1] - 2026-09-02
 
 This minor release focuses mainly on compatibility with Windows including some longstanding bugfixes as drive by.
