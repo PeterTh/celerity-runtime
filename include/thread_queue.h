@@ -44,12 +44,6 @@ class thread_queue {
 		}
 	}
 
-	/// Select timing after worker startup but before the first submit. Publishing the first job also publishes this setting to the worker.
-	void set_profiling_before_first_submit(const bool enabled) {
-		assert(m_impl != nullptr);
-		m_impl->enable_profiling = enabled;
-	}
-
 	/// Submit a job to the thread queue.
 	/// `fn` must take no arguments and return either `void` or a type convertible to `void *`, which will be forwarded as the result into the event.
 	template <typename Fn>
@@ -129,7 +123,7 @@ class thread_queue {
 	// pimpl'd to keep thread_queue movable
 	struct impl {
 		double_buffered_queue<job> queue;
-		bool enable_profiling;
+		const bool enable_profiling;
 		std::thread thread;
 
 		explicit impl(const named_threads::thread_type t_type, const bool enable_profiling)

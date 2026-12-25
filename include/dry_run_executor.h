@@ -29,8 +29,6 @@ class dry_run_executor final : public executor {
 
 	~dry_run_executor() override;
 
-	void init_backend(bool /* enable_profiling */) override {}
-
 	void track_user_allocation(allocation_id aid, void* ptr) override;
 	void track_host_object_instance(host_object_id hoid, std::unique_ptr<host_object_instance> instance) override;
 	void track_reducer(reduction_id rid, std::unique_ptr<reducer> reducer) override;

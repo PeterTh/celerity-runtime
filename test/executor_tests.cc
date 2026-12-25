@@ -193,7 +193,7 @@ class mock_backend final : public backend {
 
 	const system_info& get_system_info() const override { return m_system; }
 
-	void init(bool /* enable_profiling */) override {}
+	void init() override {}
 
 	void* debug_alloc(size_t size) override { return malloc(size); }
 	void debug_free(void* ptr) override { free(ptr); }
@@ -320,7 +320,6 @@ class executor_test_context final : private executor::delegate {
 			auto root_comm = std::make_unique<mock_exec_communicator>(&m_log);
 			m_root_comm = root_comm.get();
 			m_executor = std::make_unique<live_executor>(std::move(backend), std::move(root_comm), static_cast<executor::delegate*>(this), live_policy);
-			m_executor->init_backend(false);
 		}
 	}
 

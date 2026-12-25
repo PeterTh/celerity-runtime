@@ -382,7 +382,8 @@ namespace detail {
 			name_and_pin_and_order_this_thread(named_threads::thread_type::application);
 		}
 
-		const sycl_backend::configuration backend_config = {.per_device_submission_threads = m_cfg->should_use_backend_device_submission_threads()};
+		const sycl_backend::configuration backend_config = {.per_device_submission_threads = m_cfg->should_use_backend_device_submission_threads(),
+		    .profiling = profiling.has_value() || m_cfg->should_enable_device_profiling()};
 		auto backend = make_sycl_backend(select_backend(sycl_backend_enumerator{}, devices), devices, backend_config);
 		const auto system = backend->get_system_info(); // backend is about to be moved
 
@@ -399,7 +400,6 @@ namespace detail {
 #endif
 			m_exec = std::make_unique<live_executor>(std::move(backend), std::move(comm), static_cast<executor::delegate*>(this));
 		}
-		m_exec->init_backend(profiling.has_value() || m_cfg->should_enable_device_profiling());
 
 		if(m_cfg->should_record()) {
 			m_task_recorder = std::make_unique<task_recorder>();

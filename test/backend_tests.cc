@@ -68,9 +68,8 @@ std::tuple<sycl_backend_type, std::unique_ptr<backend>, std::vector<sycl::device
 	CAPTURE(backend_type, sycl_devices);
 
 	if(sycl_devices.empty()) { SKIP("No devices available for backend"); }
-	const sycl_backend::configuration be_config{.per_device_submission_threads = enable_device_submission_threads};
+	const sycl_backend::configuration be_config{.per_device_submission_threads = enable_device_submission_threads, .profiling = enable_profiling};
 	auto backend = make_sycl_backend(backend_type, sycl_devices, be_config);
-	backend->init(enable_profiling);
 	return {backend_type, std::move(backend), std::move(sycl_devices)};
 }
 

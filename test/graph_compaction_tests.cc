@@ -236,7 +236,6 @@ TEST_CASE_METHOD(test_utils::runtime_fixture, "reaching an epoch will prune all 
 	constexpr int num_nodes = 2;
 
 	detail::runtime::init(nullptr, nullptr);
-	queue q;
 	auto& rt = detail::runtime::get_instance();
 	auto& tdag = runtime_testspy::get_task_graph(rt);
 

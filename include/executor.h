@@ -45,9 +45,6 @@ class executor {
 	/// Waits until an epoch with `epoch_action::shutdown` has executed and the executor thread has exited.
 	virtual ~executor() = default;
 
-	/// Initializes backend queues before the first user submission. Startup and shutdown epochs also work without any queues.
-	virtual void init_backend(bool enable_profiling) = 0;
-
 	/// Informs the executor about the runtime address of an allocation on user_memory_id. Must be called before submitting any instruction referring to the
 	/// allocation id in question. User allocations are later removed from executor tracking as they appear in an instruction_garbage list attached to a horizon
 	/// or epoch instruction.

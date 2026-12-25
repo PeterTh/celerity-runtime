@@ -156,15 +156,16 @@ struct sycl_backend::impl {
 
 	struct host_state {
 		sycl::context sycl_context;
-		thread_queue alloc_queue{named_threads::thread_type::alloc};
+		thread_queue alloc_queue;
 		std::vector<thread_queue> queues; // TODO naming vs alloc_queue?
 
 		// pass devices to ensure the sycl_context receives the correct platform
-		explicit host_state(const std::vector<sycl::device>& all_devices)
+		explicit host_state(const std::vector<sycl::device>& all_devices, bool enable_profiling)
 		    // DPC++ requires exactly one CUDA device here, but for allocation the sycl_context mostly means "platform".
 		    // - TODO assert that all devices belong to the same platform + backend here
 		    // - TODO test Celerity on a (SimSYCL) system without GPUs
-		    : sycl_context(all_devices.at(0)) {}
+		    : sycl_context(all_devices.at(0)), //
+		      alloc_queue(named_threads::thread_type::alloc, enable_profiling) {}
 	};
 
 	system_info system;
@@ -172,10 +173,9 @@ struct sycl_backend::impl {
 	host_state host;
 	using configuration = sycl_backend::configuration;
 	configuration config;
-	bool profiling = false;
 
 	impl(const std::vector<sycl::device>& devices, const configuration& config)
-	    : devices(devices.begin(), devices.end()), host(devices), config(config) //
+	    : devices(devices.begin(), devices.end()), host(devices, config.profiling), config(config) //
 	{
 		// For now, we assume distinct memories per device. TODO some targets, (OpenMP emulated devices), might deviate from that.
 		system.devices.resize(devices.size());
@@ -196,7 +196,7 @@ struct sycl_backend::impl {
 
 	thread_queue& get_host_queue(const size_t lane) {
 		assert(lane <= host.queues.size());
-		if(lane == host.queues.size()) { host.queues.emplace_back(named_threads::task_type_host_queue(lane), profiling); }
+		if(lane == host.queues.size()) { host.queues.emplace_back(named_threads::task_type_host_queue(lane), config.profiling); }
 		return host.queues[lane];
 	}
 
@@ -204,8 +204,8 @@ struct sycl_backend::impl {
 		auto& device = devices[did];
 		assert(lane <= device.queues.size());
 		if(lane == device.queues.size()) {
-			const auto properties = profiling ? sycl::property_list{sycl::property::queue::enable_profiling{}, sycl::property::queue::in_order{}}
-			                                  : sycl::property_list{sycl::property::queue::in_order{}};
+			const auto properties = config.profiling ? sycl::property_list{sycl::property::queue::enable_profiling{}, sycl::property::queue::in_order{}}
+			                                         : sycl::property_list{sycl::property::queue::in_order{}};
 			device.queues.emplace_back(device.sycl_device, sycl::async_handler(sycl_backend_detail::report_errors), properties);
 		}
 		return device.queues[lane];
@@ -221,10 +221,10 @@ sycl_backend::sycl_backend(const std::vector<sycl::device>& devices, const confi
 	sycl::free(sycl::aligned_alloc_host(alignof(std::max_align_t), 1, m_impl->host.sycl_context), m_impl->host.sycl_context);
 #endif
 
-	// Start and pin submission workers at runtime initialization. Their jobs forward the actual device events and discard the thread queue events.
+	// Initialize a submission thread with hydrator for each device, if they are enabled
 	if(m_impl->config.per_device_submission_threads) {
 		for(device_id did = 0; did < m_impl->system.devices.size(); ++did) {
-			m_impl->devices[did].submission_thread.emplace(named_threads::task_type_device_submitter(did.value));
+			m_impl->devices[did].submission_thread.emplace(named_threads::task_type_device_submitter(did.value), m_impl->config.profiling);
 			// no need to wait for the event -> will happen before the first task is submitted
 			(void)m_impl->devices[did].submission_thread->submit([] { closure_hydrator::make_available(); });
 		}
@@ -243,11 +243,8 @@ sycl_backend::~sycl_backend() {
 
 const system_info& sycl_backend::get_system_info() const { return m_impl->system; }
 
-void sycl_backend::init(const bool enable_profiling) {
+void sycl_backend::init() {
 	CELERITY_DETAIL_TRACY_ZONE_SCOPED("sycl::init", sycl_init);
-
-	m_impl->profiling = enable_profiling;
-	m_impl->host.alloc_queue.set_profiling_before_first_submit(enable_profiling);
 
 	// Instantiate the first in-order queue on each device. At least for CUDA systems this will perform device initialization, which can take > 100 ms / device.
 	for(device_id did = 0; did < m_impl->system.devices.size(); ++did) {
@@ -312,16 +309,16 @@ async_event sycl_backend::enqueue_device_kernel(const device_id device, const si
 	return enqueue_device_work(device, lane, [=, this, acc_infos = std::move(accessor_infos)](sycl::queue& queue) mutable {
 		CELERITY_DETAIL_TRACY_ZONE_SCOPED("sycl::submit", sycl_submit);
 		host_time_interval submission;
-		if(m_impl->profiling) { submission.begin = std::chrono::steady_clock::now(); }
+		if(m_impl->config.profiling) { submission.begin = std::chrono::steady_clock::now(); }
 		auto event = queue.submit([&](sycl::handler& sycl_cgh) {
 			auto& hydrator = closure_hydrator::get_instance();
 			hydrator.arm(target::device, std::move(acc_infos));
 			const auto launch_hydrated = hydrator.hydrate<target::device>(sycl_cgh, launch);
 			launch_hydrated(sycl_cgh, execution_range, reduction_ptrs);
 		});
-		if(m_impl->profiling) { submission.end = std::chrono::steady_clock::now(); }
+		if(m_impl->config.profiling) { submission.end = std::chrono::steady_clock::now(); }
 		sycl_backend_detail::flush(queue);
-		if(m_impl->profiling) { return make_async_event<sycl_backend_detail::profiled_kernel_event>(std::move(event), submission); }
+		if(m_impl->config.profiling) { return make_async_event<sycl_backend_detail::profiled_kernel_event>(std::move(event), submission); }
 		return make_async_event<sycl_backend_detail::sycl_event>(std::move(event), false);
 	});
 }
@@ -376,7 +373,7 @@ async_event celerity::detail::sycl_backend::enqueue_device_work(
 	return async_event;
 }
 
-bool sycl_backend::is_profiling_enabled() const { return m_impl->profiling; }
+bool sycl_backend::is_profiling_enabled() const { return m_impl->config.profiling; }
 
 std::vector<sycl_backend_type> sycl_backend_enumerator::compatible_backends(const sycl::device& device) const {
 	std::vector<backend_type> backends{backend_type::generic};

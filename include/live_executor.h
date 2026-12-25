@@ -14,9 +14,6 @@
 
 namespace celerity::detail::live_executor_detail {
 
-struct backend_init {
-	bool enable_profiling;
-};
 struct user_allocation_transfer {
 	allocation_id aid;
 	void* ptr = nullptr;
@@ -37,7 +34,7 @@ struct profiled_instruction_batch {
 	instruction_batch batch;
 	batch_profile profile;
 };
-using submission = std::variant<backend_init, instruction_batch, std::unique_ptr<profiled_instruction_batch>, user_allocation_transfer, host_object_transfer,
+using submission = std::variant<instruction_batch, std::unique_ptr<profiled_instruction_batch>, user_allocation_transfer, host_object_transfer,
     reducer_transfer, scheduler_idle_state_change>;
 
 // The scheduler pushes one submission per compiled command while the executor polls the same queue. An element that exceeds the plain batch (for instance
@@ -71,7 +68,6 @@ class live_executor final : public executor {
 
 	~live_executor() override;
 
-	void init_backend(bool enable_profiling) override;
 	void track_user_allocation(allocation_id aid, void* ptr) override;
 	void track_host_object_instance(host_object_id hoid, std::unique_ptr<host_object_instance> instance) override;
 	void track_reducer(reduction_id rid, std::unique_ptr<reducer> reducer) override;
