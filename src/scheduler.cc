@@ -221,7 +221,7 @@ void scheduler_impl::process_task_queue_event(const task_event& evt) {
 		    if(profile) {
 			    profile->data.command_build_end = profile->mapping.now();
 			    // A task can be entirely remote, even though its submission still has a local profile.
-			    if(commands.empty()) { dlg->flush({{}, {}, profile, true}); }
+			    if(commands.empty()) { dlg->flush({}, {profile, true}); }
 		    }
 
 		    for(const auto cmd : commands) {

@@ -184,7 +184,7 @@ namespace detail {
 		void task_created(const task* tsk, const std::shared_ptr<submission_profile>& profile) override;
 
 		// scheduler::delegate
-		void flush(instruction_batch batch) override;
+		void flush(instruction_batch batch, batch_profile profile) override;
 		void on_scheduler_idle() override;
 		void on_scheduler_busy() override;
 
@@ -579,10 +579,10 @@ namespace detail {
 
 	// scheduler::delegate
 
-	void runtime::impl::flush(instruction_batch batch) {
+	void runtime::impl::flush(instruction_batch batch, batch_profile profile) {
 		// thread-safe
 		assert(m_exec != nullptr);
-		m_exec->submit(std::move(batch));
+		m_exec->submit(std::move(batch), std::move(profile));
 	}
 
 	void runtime::impl::on_scheduler_idle() {

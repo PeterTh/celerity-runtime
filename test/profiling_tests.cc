@@ -251,9 +251,9 @@ TEST_CASE_METHOD(test_utils::runtime_fixture, "event copies can be queried concu
 TEST_CASE("completion requires the final instruction batch even on an idle node", "[profiling]") {
 	instruction_profiler profiler;
 	const auto profile = std::make_shared<submission_profile>(profiling_clock_mapping{}, 0, submission_profile::clock::now());
-	profiler.track({{}, {}, profile, false});
+	profiler.track({}, {profile, false});
 	CHECK_FALSE(profile->is_ready());
-	profiler.track({{}, {}, profile, true});
+	profiler.track({}, {profile, true});
 	CHECK(profile->is_ready());
 	CHECK(profile->get().complete >= profile->get().submit);
 	CHECK(profiler.empty());

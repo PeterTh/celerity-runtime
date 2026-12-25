@@ -32,7 +32,17 @@ struct reducer_transfer {
 struct scheduler_idle_state_change {
 	bool is_idle = false;
 };
-using submission = std::variant<backend_init, instruction_batch, user_allocation_transfer, host_object_transfer, reducer_transfer, scheduler_idle_state_change>;
+/// Kept behind a pointer so that profiling does not enlarge `submission`.
+struct profiled_instruction_batch {
+	instruction_batch batch;
+	batch_profile profile;
+};
+using submission = std::variant<backend_init, instruction_batch, std::unique_ptr<profiled_instruction_batch>, user_allocation_transfer, host_object_transfer,
+    reducer_transfer, scheduler_idle_state_change>;
+
+// The scheduler pushes one submission per compiled command while the executor polls the same queue. An element that exceeds the plain batch (for instance
+// by carrying an empty shared_ptr) made every hand-off slower, costing about 7% throughput on short kernels.
+static_assert(sizeof(submission) == sizeof(std::variant<instruction_batch>), "executor submissions must not grow beyond a plain instruction batch");
 
 } // namespace celerity::detail::live_executor_detail
 
@@ -66,7 +76,7 @@ class live_executor final : public executor {
 	void track_host_object_instance(host_object_id hoid, std::unique_ptr<host_object_instance> instance) override;
 	void track_reducer(reduction_id rid, std::unique_ptr<reducer> reducer) override;
 
-	void submit(instruction_batch batch) override;
+	void submit(instruction_batch batch, batch_profile profile) override;
 
 	void notify_scheduler_idle(const bool is_idle) override;
 

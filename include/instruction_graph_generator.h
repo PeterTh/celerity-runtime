@@ -58,7 +58,7 @@ class instruction_graph_generator {
 		/// generator guarantees that instruction pointers are stable and the pointed-to instructions are both immutable and safe to read from other threads.
 		///
 		/// This is exposed as a single function on vectors to minimize lock contention in a threaded delegate implementations.
-		virtual void flush(instruction_batch batch) = 0;
+		virtual void flush(instruction_batch batch, batch_profile profile) = 0;
 	};
 
 	struct policy_set {

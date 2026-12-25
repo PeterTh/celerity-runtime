@@ -82,11 +82,12 @@ struct submission_profile {
 };
 
 struct instruction_batch;
+struct batch_profile;
 
 /// Executor-local ownership of in-flight measurements. No profile references are retained in the graphs.
 class instruction_profiler {
   public:
-	void track(const instruction_batch& batch);
+	void track(const instruction_batch& batch, const batch_profile& origin);
 	bool empty() const { return m_pending.empty(); }
 	void issue(instruction_id iid);
 	void retire(instruction_id iid, async_event* event = nullptr);

@@ -26,8 +26,9 @@ void dry_run_executor::track_reducer(reduction_id rid, std::unique_ptr<reducer> 
 	(void)reducer; // destroy immediately
 }
 
-void dry_run_executor::submit(instruction_batch batch) {
-	assert(!batch.profile);
+void dry_run_executor::submit(instruction_batch batch, batch_profile profile) {
+	assert(!profile.profile);
+	(void)profile;
 	m_submission_queue.push(std::move(batch.instructions));
 }
 

@@ -35,7 +35,7 @@ class dry_run_executor final : public executor {
 	void track_host_object_instance(host_object_id hoid, std::unique_ptr<host_object_instance> instance) override;
 	void track_reducer(reduction_id rid, std::unique_ptr<reducer> reducer) override;
 
-	void submit(instruction_batch batch) override;
+	void submit(instruction_batch batch, batch_profile profile) override;
 
 	void notify_scheduler_idle(bool is_idle) override;
 

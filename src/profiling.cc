@@ -91,12 +91,12 @@ const experimental::event_profile& submission_profile::get() {
 	return data;
 }
 
-void instruction_profiler::track(const instruction_batch& batch) {
-	auto& profile = *batch.profile;
+void instruction_profiler::track(const instruction_batch& batch, const batch_profile& origin) {
+	auto& profile = *origin.profile;
 	assert(!profile.all_batches_received);
 	profile.pending_instructions += batch.instructions.size();
 	for(const auto instr : batch.instructions) {
-		const auto [it, inserted] = m_pending.emplace(instr->get_id(), entry{batch.profile});
+		const auto [it, inserted] = m_pending.emplace(instr->get_id(), entry{origin.profile});
 		assert(inserted);
 		auto& tracked = it->second;
 		tracked.op = matchbox::match(
@@ -111,7 +111,7 @@ void instruction_profiler::track(const instruction_batch& batch) {
 		    [](const gather_receive_instruction&) { return operation::network; }, [](const split_receive_instruction&) { return operation::split_receive; },
 		    [](const await_receive_instruction&) { return operation::await_receive; }, [](const auto&) { return operation::other; });
 	}
-	profile.all_batches_received = batch.last_for_profile;
+	profile.all_batches_received = origin.last;
 	profile.complete_if_ready();
 }
 

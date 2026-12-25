@@ -2311,7 +2311,7 @@ void generator_impl::flush_batch(batch&& batch, const std::shared_ptr<submission
 	}));
 
 	if(m_delegate != nullptr && (!batch.generated_instructions.empty() || !batch.generated_pilots.empty() || last_for_profile)) {
-		m_delegate->flush({std::move(batch.generated_instructions), std::move(batch.generated_pilots), profile, last_for_profile});
+		m_delegate->flush({std::move(batch.generated_instructions), std::move(batch.generated_pilots)}, {profile, last_for_profile});
 	}
 
 #ifndef NDEBUG // ~batch() checks if it has been flushed, which we want to acknowledge even if m_delegate == nullptr
