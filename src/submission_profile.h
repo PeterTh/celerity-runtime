@@ -29,15 +29,15 @@ struct profiling_clock_mapping {
 	uint64_t native_anchor = 0;
 	ns host_anchor{};
 
-	ns from_host(const clock::time_point time) const {
-		return std::chrono::duration_cast<ns>(time.time_since_epoch()) - (calibration ? calibration->host_origin : ns::zero());
+	experimental::host_timestamp from_host(const clock::time_point time) const {
+		return experimental::host_timestamp(std::chrono::duration_cast<ns>(time.time_since_epoch()) - (calibration ? calibration->host_origin : ns::zero()));
 	}
 
-	ns now() const { return from_host(clock::now()); }
+	experimental::host_timestamp now() const { return from_host(clock::now()); }
 
-	ns from_device(const uint64_t time) const {
+	experimental::device_timestamp from_device(const uint64_t time) const {
 		// Subtract in the unsigned domain before converting the (possibly negative) interval.
-		return host_anchor + ns(static_cast<int64_t>(time - native_anchor));
+		return experimental::device_timestamp(host_anchor + ns(static_cast<int64_t>(time - native_anchor)));
 	}
 };
 

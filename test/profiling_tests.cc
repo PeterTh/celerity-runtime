@@ -7,9 +7,11 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <unordered_map>
 #include <vector>
 
+#include <catch2/catch_approx.hpp>
 #include <libenvpp/env.hpp>
 
 
@@ -164,9 +166,9 @@ TEST_CASE_METHOD(test_utils::runtime_fixture, "a local event outlives the queue 
 		CHECK(k.command_end <= info->command_end);
 		CHECK(k.command_end - k.command_start == std::chrono::nanoseconds(k.raw_command_end - k.raw_command_start));
 		if(mode == cx::profiling_clock::local) {
-			CHECK(k.command_submit == std::chrono::nanoseconds(k.raw_command_submit));
-			CHECK(k.command_start == std::chrono::nanoseconds(k.raw_command_start));
-			CHECK(k.command_end == std::chrono::nanoseconds(k.raw_command_end));
+			CHECK(k.command_submit.time_since_epoch() == std::chrono::nanoseconds(k.raw_command_submit));
+			CHECK(k.command_start.time_since_epoch() == std::chrono::nanoseconds(k.raw_command_start));
+			CHECK(k.command_end.time_since_epoch() == std::chrono::nanoseconds(k.raw_command_end));
 		}
 	}
 	const auto again = copy.try_get_profiling_info();
@@ -205,9 +207,9 @@ TEST_CASE("native timestamps are queried once and only on demand", "[profiling]"
 				CHECK_THROWS_AS(profile.get(), std::runtime_error);
 				CHECK_THROWS_AS(profile.get(), std::runtime_error);
 			} else {
-				CHECK(profile.get().command_submit == -2ns);
-				CHECK(profile.get().command_start == -1ns);
-				CHECK(profile.get().command_end == 1ns);
+				CHECK(profile.get().command_submit == cx::device_timestamp(-2ns));
+				CHECK(profile.get().command_start == cx::device_timestamp(-1ns));
+				CHECK(profile.get().command_end == cx::device_timestamp(1ns));
 			}
 			CHECK(queries == 1);
 			CHECK(profile.kernels.empty());
@@ -274,67 +276,150 @@ TEST_CASE("completion requires the final instruction batch even on an idle node"
 	CHECK(profiler.empty());
 }
 
+static cx::host_timestamp host_time(const std::chrono::nanoseconds t) { return cx::host_timestamp(t); }
+static cx::device_timestamp device_time(const std::chrono::nanoseconds t) { return cx::device_timestamp(t); }
+
+template <typename A, typename B>
+concept subtractable = requires(A a, B b) { a - b; };
+template <typename A, typename B>
+concept comparable = requires(A a, B b) { a < b; };
+template <typename T>
+concept convertible_to_host_time = requires(T t) { t.to_host_time(); };
+
+// Host and device clocks are unrelated unless calibrated, so mixing their timestamps must not compile.
+static_assert(subtractable<cx::host_timestamp, cx::host_timestamp>);
+static_assert(subtractable<cx::device_timestamp, cx::device_timestamp>);
+static_assert(!subtractable<cx::device_timestamp, cx::host_timestamp>);
+static_assert(!subtractable<cx::host_timestamp, cx::device_timestamp>);
+static_assert(!comparable<cx::device_timestamp, cx::host_timestamp>);
+static_assert(!std::is_convertible_v<cx::device_timestamp, cx::host_timestamp>);
+static_assert(subtractable<cx::aggregate_timestamp<cx::device_timestamp>, cx::aggregate_timestamp<cx::device_timestamp>>);
+static_assert(!subtractable<cx::aggregate_timestamp<cx::device_timestamp>, cx::aggregate_timestamp<cx::host_timestamp>>);
+static_assert(!subtractable<cx::aggregate_timestamp<cx::host_timestamp>, cx::aggregate_timestamp<cx::device_timestamp>>);
+static_assert(convertible_to_host_time<cx::aggregate_timestamp<cx::device_timestamp>>);
+static_assert(!convertible_to_host_time<cx::aggregate_timestamp<cx::host_timestamp>>);
+static_assert(std::is_same_v<decltype(cx::aggregated_event::submit), cx::aggregate_timestamp<cx::host_timestamp>>);
+static_assert(std::is_same_v<decltype(cx::aggregated_event::command_start), cx::aggregate_timestamp<cx::device_timestamp>>);
+
 TEST_CASE("aggregate timestamps preserve node positions and skip absent stages", "[profiling]") {
 	std::vector<cx::event_profile> profiles(4);
 	for(size_t i = 0; i < profiles.size(); ++i) {
 		profiles[i].node_id = i;
 		profiles[i].calibration.emplace();
-		profiles[i].submit = 10ns;
+		profiles[i].submit = host_time(10ns);
 	}
-	profiles[0].command_start = 13ns;
-	profiles[2].command_start = -4ns;
-	profiles[3].command_start = 0ns;
-	profiles[0].command_end = 17ns;
-	profiles[1].command_end = 22ns;
-	profiles[2].command_end = 2ns;
-	profiles[3].command_end = 6ns;
+	profiles[0].command_start = device_time(13ns);
+	profiles[2].command_start = device_time(-4ns);
+	profiles[3].command_start = device_time(0ns);
+	profiles[0].command_end = device_time(17ns);
+	profiles[1].command_end = device_time(22ns);
+	profiles[2].command_end = device_time(2ns);
+	profiles[3].command_end = device_time(6ns);
 
 	const auto event = cx::aggregated_event(profiles);
-	CHECK(event.command_start.values() == std::vector<std::optional<std::chrono::nanoseconds>>{13ns, std::nullopt, -4ns, 0ns});
-	CHECK(event.command_start.count() == 3);
-	CHECK(event.command_start.first() == -4ns);
-	CHECK(event.command_start.last() == 13ns);
-	CHECK(event.command_start.mean() == 3ns);
-	CHECK(event.command_start.median() == 0ns);
-	CHECK(event.command_end.count() == 4);
-	CHECK(event.command_end.mean()->count() == 11.75);
-	CHECK(event.command_end.median()->count() == 11.5);
-	CHECK(event.copy_end.count() == 0);
+	CHECK(
+	    event.command_start.values() == std::vector<std::optional<cx::device_timestamp>>{device_time(13ns), std::nullopt, device_time(-4ns), device_time(0ns)});
+	CHECK(event.command_start.num_readings() == 3);
+	CHECK(event.command_start.first() == device_time(-4ns));
+	CHECK(event.command_start.last() == device_time(13ns));
+	CHECK(event.command_end.num_readings() == 4);
+	CHECK(event.copy_end.num_readings() == 0);
 	CHECK_FALSE(event.copy_end.first());
 	CHECK_FALSE(event.copy_end.last());
-	CHECK_FALSE(event.copy_end.mean());
-	CHECK_FALSE(event.copy_end.median());
 
 	const auto duration = event.command_end - event.command_start;
-	CHECK(duration.count() == 3);
-	CHECK(duration.first() == 4ns);
-	CHECK(duration.last() == 6ns);
+	CHECK(duration.num_readings() == 3);
+	CHECK(duration.min() == 4ns);
+	CHECK(duration.max() == 6ns);
+	CHECK(duration.mean()->count() == Catch::Approx(16.0 / 3));
 	CHECK(duration.median() == 6ns);
 	CHECK_FALSE(duration.values()[1]);
-	CHECK((event.command_start - event.submit).first() == -14ns);
+
+	const auto none = event.copy_end - event.copy_begin;
+	CHECK(none.num_readings() == 0);
+	CHECK_FALSE(none.min());
+	CHECK_FALSE(none.max());
+	CHECK_FALSE(none.mean());
+	CHECK_FALSE(none.median());
+
+	// Comparing a device with a host timestamp takes an explicit conversion, which exists for shared clocks only.
+	CHECK(profiles[0].to_host_time(device_time(13ns)) == host_time(13ns));
+	const auto since_submit = event.command_end.to_host_time() - event.submit;
+	CHECK(since_submit.values() == std::vector<std::optional<std::chrono::nanoseconds>>{7ns, 12ns, -8ns, -4ns});
+	CHECK(since_submit.min() == -8ns);
+	CHECK(since_submit.max() == 12ns);
+	CHECK(since_submit.mean()->count() == 1.75);
+	CHECK(since_submit.median()->count() == 1.5);
+	CHECK(event.command_start.to_host_time().first() == host_time(-4ns));
+
 	profiles.pop_back();
-	CHECK_THROWS_AS(event.command_start - cx::aggregated_event(profiles).submit, std::invalid_argument);
+	CHECK_THROWS_AS(event.submit - cx::aggregated_event(profiles).submit, std::invalid_argument);
 	profiles[0].task_id = 1;
 	CHECK_THROWS_AS(cx::aggregated_event{profiles}, std::invalid_argument);
 }
 
-TEST_CASE("local clock statistics use per-node origins but differences compare original readings", "[profiling]") {
+TEST_CASE("intervals between shared timestamps use each node's clock readings", "[profiling]") {
+	// Two submissions on two nodes. A recalibration in between moved the origin of node 1 by 50ns.
+	std::vector<cx::event_profile> profiles(2);
+	profiles[0].calibration.emplace().host_origin = 1000ns;
+	profiles[1].calibration.emplace().host_origin = 2000ns;
+	profiles[1].node_id = 1;
+	for(auto& p : profiles) {
+		p.submit = host_time(10ns);
+		p.kernels.push_back({0, 0, host_time(11ns), host_time(12ns), device_time(12ns), device_time(20ns), device_time(60ns), 4990, 5000, 5040});
+		p.command_start = device_time(20ns);
+		p.command_end = device_time(60ns);
+	}
+	const auto first = cx::aggregated_event(profiles);
+
+	profiles[1].calibration->host_origin = 2050ns;
+	for(auto& p : profiles) {
+		p.task_id = 1;
+		p.submit = host_time(110ns);
+		// Two launches whose calibrated timestamps moved by another 7ns against the device clock.
+		p.kernels = {{0, 0, host_time(111ns), host_time(112ns), device_time(500ns), device_time(527ns), device_time(727ns), 5480, 5500, 5700},
+		    {1, 1, host_time(113ns), host_time(114ns), device_time(600ns), device_time(627ns), device_time(677ns), 5580, 5600, 5650}};
+		p.command_start = device_time(527ns);
+		p.command_end = device_time(727ns);
+	}
+	const auto second = cx::aggregated_event(profiles);
+
+	CHECK(second.submit.values() == std::vector<std::optional<cx::host_timestamp>>{host_time(110ns), host_time(110ns)});
+	CHECK((second.submit - first.submit).values() == std::vector<std::optional<std::chrono::nanoseconds>>{100ns, 150ns});
+	CHECK((first.submit - second.submit).max() == -100ns);
+	CHECK((second.command_start - first.command_end).values() == std::vector<std::optional<std::chrono::nanoseconds>>{460ns, 460ns});
+	CHECK((second.command_end - second.command_start).min() == 200ns);
+
+	// A converted timestamp is an estimate on the shared timeline and has no clock reading of its own.
+	CHECK((second.command_start.to_host_time() - first.submit).min() == 517ns);
+	CHECK((second.submit - first.command_end.to_host_time()).max() == 50ns);
+}
+
+TEST_CASE("local clock readings are compared node by node", "[profiling]") {
 	std::vector<cx::event_profile> profiles(3);
 	for(size_t i = 0; i < profiles.size(); ++i) {
 		profiles[i].node_id = i;
-		profiles[i].submit = 100ns * (i + 1);
+		profiles[i].submit = host_time(100ns * (i + 1));
 		profiles[i].complete = *profiles[i].submit + 20ns;
-		profiles[i].command_submit = 1s * (i + 1);
+		profiles[i].command_submit = device_time(1s * (i + 1));
 		profiles[i].command_start = *profiles[i].command_submit + 1ns;
 	}
 	profiles[0].command_start.reset();
 	const auto first = cx::aggregated_event(profiles);
-	CHECK(first.submit.last() == 0ns);
-	CHECK(first.complete.mean() == 20ns);
-	CHECK(first.command_submit.first() == 0ns);
-	CHECK(first.command_start.median() == 1ns);
-	CHECK(first.profiles()[1].command_start == 2s + 1ns);
-	CHECK_THROWS_AS(first.command_start - first.submit, std::invalid_argument);
+	CHECK(first.submit.values()[2] == host_time(300ns));
+	CHECK(first.submit.num_readings() == 3);
+	CHECK(first.profiles()[1].command_start == device_time(2s + 1ns));
+
+	// The clocks of different nodes, and the host and device clocks of one node, are unrelated.
+	CHECK_THROWS_AS(first.submit.first(), std::logic_error);
+	CHECK_THROWS_AS(first.command_start.last(), std::logic_error);
+	CHECK_THROWS_AS(first.command_start.to_host_time(), std::logic_error);
+	CHECK_THROWS_AS(first.profiles()[1].to_host_time(device_time(2s)), std::logic_error);
+
+	CHECK((first.complete - first.submit).mean() == 20ns);
+	const auto queued = first.command_start - first.command_submit;
+	CHECK(queued.num_readings() == 2);
+	CHECK(queued.median() == 1ns);
 
 	for(auto& p : profiles) {
 		++p.task_id;
@@ -346,9 +431,14 @@ TEST_CASE("local clock statistics use per-node origins but differences compare o
 	const auto second = cx::aggregated_event(profiles);
 	CHECK((second.submit - first.submit).mean() == 33ns);
 	const auto intervals = second.command_start - first.command_start;
-	CHECK(intervals.count() == 1);
+	CHECK(intervals.num_readings() == 1);
 	CHECK(intervals.values()[1] == 101ns);
-	CHECK((first.command_start - second.command_start).first() == -101ns);
+	CHECK((first.command_start - second.command_start).min() == -101ns);
+
+	for(auto& p : profiles) {
+		p.calibration.emplace();
+	}
+	CHECK_THROWS_AS(cx::aggregated_event(profiles).submit - first.submit, std::invalid_argument);
 }
 
 TEST_CASE_METHOD(test_utils::runtime_fixture, "aggregation flushes lookahead without waiting for later work or inserting an epoch", "[profiling]") {
@@ -378,10 +468,10 @@ TEST_CASE_METHOD(test_utils::runtime_fixture, "aggregation flushes lookahead wit
 	CHECK_FALSE(premature);
 	CHECK(runtime_testspy::get_latest_epoch_reached(runtime::get_instance()) == epoch);
 	REQUIRE(writer.profiles().size() == 1);
-	CHECK(writer.command_submit.count() == 1);
+	CHECK(writer.command_submit.num_readings() == 1);
 	CHECK(writer.complete.first() == write.try_get_profiling_info()->complete);
 	const auto reader = cx::aggregate_event(blocked);
-	CHECK(reader.host_task_end.count() == 1);
+	CHECK(reader.host_task_end.num_readings() == 1);
 	CHECK(reader.host_task_start.first() >= writer.kernel_submit_end.first());
 	CHECK(runtime_testspy::get_latest_epoch_reached(runtime::get_instance()) == epoch);
 }
@@ -403,7 +493,7 @@ TEST_CASE_METHOD(test_utils::runtime_fixture, "events retain the calibration in 
 	CHECK(p.calibration->host_origin == r.calibration->host_origin);
 	CHECK(*r.submit - r.calibration->age >= *p.submit);
 	CHECK(*p.submit - p.calibration->age <= *p.submit);
-	CHECK((second.submit - first.submit).first() >= 0ns);
+	CHECK((second.submit - first.submit).min() >= 0ns);
 	CHECK(cx::aggregate_event(old).command_end.first() == first.command_end.first());
 }
 

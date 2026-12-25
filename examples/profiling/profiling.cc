@@ -52,9 +52,10 @@ int main() {
 		const auto transfers = gathered.transfer_end - gathered.transfer_begin;
 		std::cout << std::fixed << std::setprecision(2);
 		if(const auto median = elapsed.median()) {
-			std::cout << "Median time per iteration across " << elapsed.count() << " nodes = " << microseconds(*median).count() / (iterations - 1) << " us\n";
+			std::cout << "Median time per iteration across " << elapsed.num_readings() << " nodes = " << microseconds(*median).count() / (iterations - 1)
+			          << " us\n";
 		}
-		if(const auto longest = transfers.last()) { std::cout << "Longest local transfer window = " << microseconds(*longest).count() << " us\n"; }
+		if(const auto longest = transfers.max()) { std::cout << "Longest local transfer window = " << microseconds(*longest).count() << " us\n"; }
 		std::cout << "Device launches on node 0 in the last iteration = " << local.kernels.size() << '\n';
 		if(sum != static_cast<int>(size) * iterations) { return EXIT_FAILURE; }
 	}

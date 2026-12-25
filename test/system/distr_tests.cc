@@ -475,9 +475,9 @@ namespace detail {
 		REQUIRE(local);
 		REQUIRE(writes.profiles().size() == num_nodes);
 		CHECK(writes.profiles()[nid].complete == local->complete);
-		CHECK(writes.command_start.count() == num_nodes);
-		CHECK(writes.network_begin.count() == 0);
-		CHECK(writes.command_end.count() == num_nodes);
+		CHECK(writes.command_start.num_readings() == num_nodes);
+		CHECK(writes.network_begin.num_readings() == 0);
+		CHECK(writes.command_end.num_readings() == num_nodes);
 		REQUIRE(writes.profiles()[nid].kernels.size() == local->kernels.size());
 		for(size_t i = 0; i < local->kernels.size(); ++i) {
 			const auto& k = writes.profiles()[nid].kernels[i];
@@ -493,12 +493,12 @@ namespace detail {
 			CHECK(k.raw_command_start == actual.raw_command_start);
 			CHECK(k.raw_command_end == actual.raw_command_end);
 		}
-		CHECK(reads.complete.count() == num_nodes);
-		CHECK(reads.network_begin.count() == num_nodes);
-		CHECK(reads.network_end.count() == num_nodes);
-		CHECK(reads.host_task_start.count() == 1);
+		CHECK(reads.complete.num_readings() == num_nodes);
+		CHECK(reads.network_begin.num_readings() == num_nodes);
+		CHECK(reads.network_end.num_readings() == num_nodes);
+		CHECK(reads.host_task_start.num_readings() == 1);
 		CHECK(reads.host_task_end.values()[0].has_value());
-		CHECK(reads.command_submit.count() == 0);
+		CHECK(reads.command_submit.num_readings() == 0);
 		for(size_t i = 0; i < num_nodes; ++i) {
 			const auto& p = reads.profiles()[i];
 			CHECK(p.node_id == i);
@@ -511,14 +511,14 @@ namespace detail {
 			CHECK(p.kernels.empty());
 			CHECK(writes.profiles()[i].kernels.size() >= 2);
 		}
-		CHECK(hosts.submit.count() == num_nodes);
-		CHECK(hosts.command_build_end.count() == num_nodes);
-		CHECK(hosts.instruction_build_end.count() == 1);
-		CHECK(hosts.host_task_start.count() == 1);
-		CHECK(hosts.transfer_begin.count() == 0);
-		CHECK(hosts.complete.count() == num_nodes);
-		CHECK((hosts.host_task_end - reads.host_task_end).count() == 1);
-		CHECK((reads.network_end - writes.kernel_submit_begin).count() == num_nodes);
+		CHECK(hosts.submit.num_readings() == num_nodes);
+		CHECK(hosts.command_build_end.num_readings() == num_nodes);
+		CHECK(hosts.instruction_build_end.num_readings() == 1);
+		CHECK(hosts.host_task_start.num_readings() == 1);
+		CHECK(hosts.transfer_begin.num_readings() == 0);
+		CHECK(hosts.complete.num_readings() == num_nodes);
+		CHECK((hosts.host_task_end - reads.host_task_end).num_readings() == 1);
+		CHECK((reads.network_end - writes.kernel_submit_begin).num_readings() == num_nodes);
 	}
 
 	TEST_CASE_METHOD(test_utils::runtime_fixture, "profiling tracks split receives and reductions on the consuming submission", "[profiling]") {
@@ -545,12 +545,12 @@ namespace detail {
 		});
 		const auto reduced = cx::aggregate_event(reduce);
 		const auto gathered = cx::aggregate_event(read);
-		CHECK(reduced.network_begin.count() == num_nodes);
-		CHECK(reduced.network_end.count() == num_nodes);
-		CHECK(gathered.network_begin.count() == num_nodes);
-		CHECK(gathered.network_end.count() == num_nodes);
-		CHECK(gathered.host_task_start.count() == 1);
-		CHECK(gathered.command_submit.count() == 0);
+		CHECK(reduced.network_begin.num_readings() == num_nodes);
+		CHECK(reduced.network_end.num_readings() == num_nodes);
+		CHECK(gathered.network_begin.num_readings() == num_nodes);
+		CHECK(gathered.network_end.num_readings() == num_nodes);
+		CHECK(gathered.host_task_start.num_readings() == 1);
+		CHECK(gathered.command_submit.num_readings() == 0);
 		CHECK(q.fence(sum).get()[0] == 64 * 64);
 	}
 
@@ -589,7 +589,7 @@ namespace detail {
 		failed->all_batches_received = true;
 		failed->complete_if_ready();
 		CHECK_THROWS_AS(rt.aggregate_event(failed), std::runtime_error);
-		CHECK(cx::aggregate_event(a).host_task_end.count() == 1);
+		CHECK(cx::aggregate_event(a).host_task_end.num_readings() == 1);
 	}
 
 } // namespace detail

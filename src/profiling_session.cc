@@ -47,7 +47,7 @@ namespace {
 				if(width < shortest) {
 					shortest = width;
 					mapping.native_anchor = event.get_profiling_info<sycl::info::event_profiling::command_submit>();
-					mapping.host_anchor = mapping.from_host(before) + width / 2;
+					mapping.host_anchor = mapping.from_host(before).time_since_epoch() + width / 2;
 				}
 			}
 		}

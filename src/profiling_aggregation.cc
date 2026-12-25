@@ -12,6 +12,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <exception>
+#include <functional>
 #include <iterator>
 #include <limits>
 #include <memory>
@@ -30,48 +31,77 @@ namespace celerity {
 namespace {
 
 	using ns = std::chrono::nanoseconds;
-	using reading = std::optional<ns>;
+	using experimental::device_timestamp;
+	using experimental::host_timestamp;
 
 	// Use the same field order for transposing the node profiles and for exchanging them over MPI.
-	template <typename Timestamp>
-	constexpr auto timestamp_members() {
-		using fields = experimental::event_timestamps<Timestamp>;
+	template <typename Host, typename Device>
+	constexpr auto host_members() {
+		using fields = experimental::event_timestamps<Host, Device>;
 		return std::array{&fields::submit, &fields::task_build_begin, &fields::task_build_end, &fields::command_build_begin, &fields::command_build_end,
 		    &fields::instruction_build_begin, &fields::instruction_build_end, &fields::copy_begin, &fields::copy_end, &fields::network_begin,
 		    &fields::network_end, &fields::transfer_begin, &fields::transfer_end, &fields::kernel_submit_begin, &fields::kernel_submit_end,
-		    &fields::command_submit, &fields::command_start, &fields::command_end, &fields::host_task_start, &fields::host_task_end, &fields::complete};
+		    &fields::host_task_start, &fields::host_task_end, &fields::complete};
 	}
 
-	constexpr auto profile_fields = timestamp_members<reading>();
+	template <typename Host, typename Device>
+	constexpr auto device_members() {
+		using fields = experimental::event_timestamps<Host, Device>;
+		return std::array{&fields::command_submit, &fields::command_start, &fields::command_end};
+	}
+
+	// A timestamp that is added to event_timestamps but not to these lists would silently be missing from all aggregates.
+	template <typename Members>
+	constexpr bool all_distinct(const Members& members) {
+		for(size_t i = 0; i < members.size(); ++i) {
+			for(size_t j = i + 1; j < members.size(); ++j) {
+				if(members[i] == members[j]) return false;
+			}
+		}
+		return true;
+	}
+	struct host_byte {
+		char value;
+	};
+	struct device_byte {
+		char value;
+	};
+	static_assert(sizeof(experimental::event_timestamps<host_byte, device_byte>)
+	                      == host_members<host_byte, device_byte>().size() + device_members<host_byte, device_byte>().size()
+	                  && all_distinct(host_members<host_byte, device_byte>()) && all_distinct(device_members<host_byte, device_byte>()),
+	    "host_members() and device_members() must list every member of event_timestamps exactly once");
+
+	constexpr auto host_fields = host_members<std::optional<host_timestamp>, std::optional<device_timestamp>>();
+	constexpr auto device_fields = device_members<std::optional<host_timestamp>, std::optional<device_timestamp>>();
 
 	// Differences of readings on one clock fit in a signed duration even when the native unsigned counter crosses the signed boundary.
 	ns difference(const ns end, const ns begin) { return ns(static_cast<ns::rep>(static_cast<uint64_t>(end.count()) - static_cast<uint64_t>(begin.count()))); }
+
+	template <typename Value>
+	size_t count_present(const std::vector<std::optional<Value>>& values) {
+		return std::count_if(values.begin(), values.end(), [](const auto& v) { return v.has_value(); });
+	}
+
+	template <typename Value, typename Before>
+	std::optional<Value> extremum(const std::vector<std::optional<Value>>& values, const Before before) {
+		std::optional<Value> selected;
+		for(const auto& v : values) {
+			if(v && (!selected || before(*v, *selected))) { selected = v; }
+		}
+		return selected;
+	}
 
 } // namespace
 
 namespace experimental {
 
-	size_t aggregate_timestamp::count() const {
-		return std::count_if(m_values.begin(), m_values.end(), [](const auto& t) { return t.has_value(); });
-	}
+	size_t aggregate_duration::num_readings() const { return count_present(m_values); }
 
-	reading aggregate_timestamp::first() const {
-		reading earliest;
-		for(const auto& t : m_values) {
-			if(t && (!earliest || *t < *earliest)) { earliest = t; }
-		}
-		return earliest;
-	}
+	std::optional<ns> aggregate_duration::min() const { return extremum(m_values, std::less{}); }
 
-	reading aggregate_timestamp::last() const {
-		reading latest;
-		for(const auto& t : m_values) {
-			if(t && (!latest || *t > *latest)) { latest = t; }
-		}
-		return latest;
-	}
+	std::optional<ns> aggregate_duration::max() const { return extremum(m_values, std::greater{}); }
 
-	std::optional<aggregate_timestamp::average_duration> aggregate_timestamp::mean() const {
+	std::optional<aggregate_duration::average_duration> aggregate_duration::mean() const {
 		long double sum = 0;
 		size_t n = 0;
 		for(const auto& t : m_values) {
@@ -84,7 +114,7 @@ namespace experimental {
 		return average_duration(sum / n);
 	}
 
-	std::optional<aggregate_timestamp::average_duration> aggregate_timestamp::median() const {
+	std::optional<aggregate_duration::average_duration> aggregate_duration::median() const {
 		std::vector<ns> present;
 		present.reserve(m_values.size());
 		for(const auto& t : m_values) {
@@ -98,20 +128,64 @@ namespace experimental {
 		return (average_duration(lower) + average_duration(*middle)) / 2;
 	}
 
-	aggregate_timestamp aggregate_timestamp::operator-(const aggregate_timestamp& earlier) const {
-		if(m_domain != earlier.m_domain) { throw std::invalid_argument("Cannot subtract profiling timestamps from different clock domains."); }
+	template <typename Timestamp>
+	size_t aggregate_timestamp<Timestamp>::num_readings() const {
+		return count_present(m_values);
+	}
+
+	namespace {
+		void require_shared_clocks(const bool shared) {
+			if(!shared) {
+				throw std::logic_error("Timestamps of different nodes are only comparable with shared profiling clocks. "
+				                       "Subtract two aggregate timestamps to compare the readings on each node.");
+			}
+		}
+	} // namespace
+
+	template <typename Timestamp>
+	std::optional<Timestamp> aggregate_timestamp<Timestamp>::first() const {
+		require_shared_clocks(m_shared);
+		return extremum(m_values, std::less{});
+	}
+
+	template <typename Timestamp>
+	std::optional<Timestamp> aggregate_timestamp<Timestamp>::last() const {
+		require_shared_clocks(m_shared);
+		return extremum(m_values, std::greater{});
+	}
+
+	template <typename Timestamp>
+	aggregate_duration aggregate_timestamp<Timestamp>::operator-(const aggregate_timestamp& earlier) const {
+		if(m_shared != earlier.m_shared) { throw std::invalid_argument("Cannot subtract profiling timestamps from different clock modes."); }
 		if(m_values.size() != earlier.m_values.size()) { throw std::invalid_argument("Cannot subtract profiling timestamps with different node counts."); }
 
-		// In local mode the display offsets can have a different origin for each submission.
-		const auto& ends = m_local_readings.empty() ? m_values : m_local_readings;
-		const auto& begins = earlier.m_local_readings.empty() ? earlier.m_values : earlier.m_local_readings;
-		aggregate_timestamp result;
-		result.m_values.resize(ends.size());
-		for(size_t i = 0; i < ends.size(); ++i) {
-			if(ends[i] && begins[i]) { result.m_values[i] = difference(*ends[i], *begins[i]); }
+		// Shared timestamps of different submissions can stem from different calibrations, whereas a node's own clock keeps running.
+		const bool same_clock = !m_clock_readings.empty() && !earlier.m_clock_readings.empty();
+		std::vector<std::optional<ns>> elapsed(m_values.size());
+		for(size_t i = 0; i < elapsed.size(); ++i) {
+			if(!m_values[i] || !earlier.m_values[i]) continue;
+			elapsed[i] = same_clock ? difference(*m_clock_readings[i], *earlier.m_clock_readings[i])
+			                        : difference(m_values[i]->time_since_epoch(), earlier.m_values[i]->time_since_epoch());
 		}
-		return result;
+		return aggregate_duration(std::move(elapsed));
 	}
+
+	template <typename Timestamp>
+	aggregate_timestamp<host_timestamp> aggregate_timestamp<Timestamp>::to_host_time() const
+	    requires std::same_as<Timestamp, device_timestamp>
+	{
+		if(!m_shared) { throw std::logic_error("Device timestamps can only be placed on the host timeline with shared profiling clocks."); }
+		aggregate_timestamp<host_timestamp> converted;
+		converted.m_shared = true;
+		converted.m_values.reserve(m_values.size());
+		for(const auto& t : m_values) {
+			converted.m_values.push_back(t ? std::optional(host_timestamp(t->time_since_epoch())) : std::nullopt);
+		}
+		return converted;
+	}
+
+	template class aggregate_timestamp<host_timestamp>;
+	template class aggregate_timestamp<device_timestamp>;
 
 	aggregated_event::aggregated_event(std::vector<event_profile> profiles) : m_profiles(std::move(profiles)) {
 		if(m_profiles.empty()) { throw std::invalid_argument("An aggregated event requires at least one node profile."); }
@@ -123,32 +197,40 @@ namespace experimental {
 			}
 		}
 
-		using domain = aggregate_timestamp::domain;
-		constexpr auto aggregate_fields = timestamp_members<aggregate_timestamp>();
-		for(size_t i = 0; i < profile_fields.size(); ++i) {
-			const auto field = profile_fields[i];
-			const bool device = field == &event_profile::command_submit || field == &event_profile::command_start || field == &event_profile::command_end;
-			auto& column = this->*aggregate_fields[i];
+		// With local clocks the values are the clock readings. With shared clocks, recover the readings so that intervals do not depend on the calibration.
+		const auto transpose = [&](auto& column, const auto field, const auto& clock_reading) {
+			column.m_shared = shared;
 			column.m_values.reserve(m_profiles.size());
-			if(shared) {
-				column.m_domain = domain::shared;
-			} else {
-				column.m_domain = device ? domain::local_device : domain::local_host;
-				column.m_local_readings.reserve(m_profiles.size());
-			}
+			if(shared) { column.m_clock_readings.reserve(m_profiles.size()); }
 			for(const auto& p : m_profiles) {
-				auto value = p.*field;
-				if(!shared) {
-					column.m_local_readings.push_back(value);
-					if(value) {
-						const auto origin = device ? p.command_submit : p.submit;
-						if(!origin) { throw std::invalid_argument("Missing time origin for a local profiling timestamp."); }
-						value = difference(*value, *origin);
-					}
-				}
+				const auto& value = p.*field;
 				column.m_values.push_back(value);
+				if(shared) { column.m_clock_readings.push_back(value ? std::optional<ns>(clock_reading(p, *value)) : std::nullopt); }
 			}
+		};
+
+		constexpr auto host_columns = host_members<aggregate_timestamp<host_timestamp>, aggregate_timestamp<device_timestamp>>();
+		for(size_t i = 0; i < host_fields.size(); ++i) {
+			transpose(this->*host_columns[i], host_fields[i],
+			    [](const event_profile& p, const host_timestamp value) { return value.time_since_epoch() + p.calibration->host_origin; });
 		}
+
+		// The launch that determines a device timestamp also provides its reading. Profiles without launches (which the runtime never
+		// produces for a submission with device timestamps) fall back to the calibrated value.
+		const auto device_reading = [](const auto raw_member, const bool latest) {
+			return [=](const event_profile& p, const device_timestamp value) {
+				if(p.kernels.empty()) return value.time_since_epoch();
+				auto raw = p.kernels.front().*raw_member;
+				for(const auto& k : p.kernels) {
+					raw = latest ? std::max(raw, k.*raw_member) : std::min(raw, k.*raw_member);
+				}
+				return ns(static_cast<ns::rep>(raw));
+			};
+		};
+		static_assert(device_fields.size() == 3, "add the reading of the new device timestamp below");
+		transpose(command_submit, &event_profile::command_submit, device_reading(&kernel_profile::raw_command_submit, false));
+		transpose(command_start, &event_profile::command_start, device_reading(&kernel_profile::raw_command_start, false));
+		transpose(command_end, &event_profile::command_end, device_reading(&kernel_profile::raw_command_end, true));
 	}
 
 	aggregated_event aggregate_event(const local_event& event) {
@@ -168,22 +250,29 @@ namespace detail {
 		constexpr size_t words_per_kernel = 9;
 
 		std::vector<uint64_t> pack_profile(const experimental::event_profile& profile) {
-			static_assert(profile_fields.size() <= 64);
+			static_assert(host_fields.size() + device_fields.size() <= 64);
 			std::vector<uint64_t> words;
-			words.reserve(1 + profile_fields.size() + 4 + words_per_kernel * profile.kernels.size());
+			words.reserve(1 + host_fields.size() + device_fields.size() + 4 + words_per_kernel * profile.kernels.size());
 			words.push_back(0); // presence mask
-			const auto pack_time = [&](const ns t) { words.push_back(static_cast<uint64_t>(t.count())); };
-			for(size_t i = 0; i < profile_fields.size(); ++i) {
-				if(const auto value = profile.*profile_fields[i]) {
-					words.front() |= uint64_t{1} << i;
-					pack_time(*value);
+			const auto pack_duration = [&](const ns t) { words.push_back(static_cast<uint64_t>(t.count())); };
+			const auto pack_time = [&](const auto t) { pack_duration(t.time_since_epoch()); };
+			size_t bit = 0;
+			const auto pack_fields = [&](const auto& fields) {
+				for(const auto field : fields) {
+					if(const auto& value = profile.*field) {
+						words.front() |= uint64_t{1} << bit;
+						pack_time(*value);
+					}
+					++bit;
 				}
-			}
+			};
+			pack_fields(host_fields);
+			pack_fields(device_fields);
 			if(const auto& c = profile.calibration) {
-				pack_time(c->host_origin);
-				pack_time(c->age);
-				pack_time(c->host_uncertainty);
-				pack_time(c->device_uncertainty);
+				pack_duration(c->host_origin);
+				pack_duration(c->age);
+				pack_duration(c->host_uncertainty);
+				pack_duration(c->device_uncertainty);
 			}
 			for(const auto& k : profile.kernels) {
 				words.push_back(k.device_id);
@@ -210,19 +299,25 @@ namespace detail {
 				words = words.subspan(1);
 				return word;
 			};
-			const auto unpack_time = [&] { return ns(static_cast<ns::rep>(unpack())); };
+			const auto unpack_duration = [&] { return ns(static_cast<ns::rep>(unpack())); };
+			const auto unpack_host = [&] { return host_timestamp(unpack_duration()); };
+			const auto unpack_device = [&] { return device_timestamp(unpack_duration()); };
 			const auto mask = unpack();
-			for(size_t i = 0; i < profile_fields.size(); ++i) {
-				if((mask & (uint64_t{1} << i)) != 0) { profile.*profile_fields[i] = unpack_time(); }
+			size_t bit = 0;
+			for(const auto field : host_fields) {
+				if((mask & (uint64_t{1} << bit++)) != 0) { profile.*field = unpack_host(); }
+			}
+			for(const auto field : device_fields) {
+				if((mask & (uint64_t{1} << bit++)) != 0) { profile.*field = unpack_device(); }
 			}
 			if(mode == experimental::profiling_clock::shared) {
-				profile.calibration = experimental::clock_calibration{unpack_time(), unpack_time(), unpack_time(), unpack_time()};
+				profile.calibration = experimental::clock_calibration{unpack_duration(), unpack_duration(), unpack_duration(), unpack_duration()};
 			}
 			assert(words.size() % words_per_kernel == 0);
 			profile.kernels.reserve(words.size() / words_per_kernel);
 			while(!words.empty()) {
-				profile.kernels.push_back({static_cast<size_t>(unpack()), profile.kernels.size(), unpack_time(), unpack_time(), unpack_time(), unpack_time(),
-				    unpack_time(), unpack(), unpack(), unpack()});
+				profile.kernels.push_back({static_cast<size_t>(unpack()), profile.kernels.size(), unpack_host(), unpack_host(), unpack_device(),
+				    unpack_device(), unpack_device(), unpack(), unpack(), unpack()});
 			}
 			return profile;
 		}

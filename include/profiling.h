@@ -1,6 +1,7 @@
 #pragma once
 
 #include <chrono>
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -26,6 +27,32 @@ enum class profiling_clock { shared, local };
 /// Repeating the call for a running runtime with the same clock has no effect. Any other call after startup throws std::logic_error.
 void enable_profiling(profiling_clock clock = profiling_clock::shared);
 
+/// Tags readings of the host's steady clock. This is only a tag for std::chrono::time_point and cannot be read like a clock.
+struct host_timeline {
+	using duration = std::chrono::nanoseconds;
+	using rep = duration::rep;
+	using period = duration::period;
+	using time_point = std::chrono::time_point<host_timeline>;
+	static constexpr bool is_steady = true;
+};
+
+/// Tags readings of the clock behind SYCL event profiling information. Like `host_timeline`, this is only a tag.
+struct device_timeline {
+	using duration = std::chrono::nanoseconds;
+	using rep = duration::rep;
+	using period = duration::period;
+	using time_point = std::chrono::time_point<device_timeline>;
+	static constexpr bool is_steady = true;
+};
+
+/// With shared clocks, an estimate of the time since profiling started on node zero. With local clocks, a reading of the node's steady clock.
+using host_timestamp = host_timeline::time_point;
+
+/// With shared clocks, an estimate of the time since profiling started on node zero. With local clocks, a timestamp as reported by SYCL.
+/// A distinct type, because the two clocks are unrelated with local clocks and related only through a calibration with shared clocks.
+/// Subtracting or comparing a host and a device timestamp therefore does not compile. See `event_profile::to_host_time`.
+using device_timestamp = device_timeline::time_point;
+
 /// The calibration in effect at submission. Add host_origin to a shared host timestamp to recover its raw steady-clock value.
 struct clock_calibration {
 	std::chrono::nanoseconds host_origin;
@@ -35,83 +62,121 @@ struct clock_calibration {
 };
 
 /// Milestones of one submission. If a stage has multiple operations, begin/start/submit denote the earliest and end the latest timestamp.
-template <typename Timestamp>
+template <typename HostTimestamp, typename DeviceTimestamp>
 struct event_timestamps {
-	Timestamp submit;
-	Timestamp task_build_begin;
-	Timestamp task_build_end;
-	Timestamp command_build_begin;
-	Timestamp command_build_end;
-	Timestamp instruction_build_begin;
-	Timestamp instruction_build_end;
-	Timestamp copy_begin;
-	Timestamp copy_end;
-	Timestamp network_begin;
-	Timestamp network_end;
-	Timestamp transfer_begin;
-	Timestamp transfer_end;
-	Timestamp kernel_submit_begin;
-	Timestamp kernel_submit_end;
-	Timestamp command_submit;
-	Timestamp command_start;
-	Timestamp command_end;
-	Timestamp host_task_start;
-	Timestamp host_task_end;
-	Timestamp complete;
+	HostTimestamp submit;
+	HostTimestamp task_build_begin;
+	HostTimestamp task_build_end;
+	HostTimestamp command_build_begin;
+	HostTimestamp command_build_end;
+	HostTimestamp instruction_build_begin;
+	HostTimestamp instruction_build_end;
+	HostTimestamp copy_begin;
+	HostTimestamp copy_end;
+	HostTimestamp network_begin;
+	HostTimestamp network_end;
+	HostTimestamp transfer_begin;
+	HostTimestamp transfer_end;
+	HostTimestamp kernel_submit_begin;
+	HostTimestamp kernel_submit_end;
+	DeviceTimestamp command_submit;
+	DeviceTimestamp command_start;
+	DeviceTimestamp command_end;
+	HostTimestamp host_task_start;
+	HostTimestamp host_task_end;
+	HostTimestamp complete;
 };
 
 /// One local device launch. Preserve the unmodified SYCL timestamps even when using a shared clock.
 struct kernel_profile {
 	size_t device_id;
 	size_t launch_index;
-	std::chrono::nanoseconds kernel_submit_begin;
-	std::chrono::nanoseconds kernel_submit_end;
-	std::chrono::nanoseconds command_submit;
-	std::chrono::nanoseconds command_start;
-	std::chrono::nanoseconds command_end;
+	host_timestamp kernel_submit_begin;
+	host_timestamp kernel_submit_end;
+	device_timestamp command_submit;
+	device_timestamp command_start;
+	device_timestamp command_end;
 	uint64_t raw_command_submit;
 	uint64_t raw_command_start;
 	uint64_t raw_command_end;
 };
 
 /// Completed measurements on one node. Stages that did not occur on this node have empty timestamps.
-struct event_profile : event_timestamps<std::optional<std::chrono::nanoseconds>> {
+struct event_profile : event_timestamps<std::optional<host_timestamp>, std::optional<device_timestamp>> {
 	size_t node_id = 0;
 	size_t task_id = 0;
 	std::optional<clock_calibration> calibration; ///< Present only in shared clock mode.
 	std::vector<kernel_profile> kernels;          ///< In instruction generation order, independent of completion order.
+
+	/// Place a device timestamp of this profile on the host timeline to compare it with host timestamps. The result is exact only to within
+	/// `calibration->device_uncertainty` and the drift of the device clock since. Requires shared clocks, throws std::logic_error otherwise.
+	host_timestamp to_host_time(device_timestamp time) const;
 };
 
-/// A timestamp or interval on each participating node. All statistics skip missing values and are empty if no node has a value.
-class aggregate_timestamp {
+/// An interval on each participating node. All statistics skip nodes without a value and are empty if no node has one.
+class aggregate_duration {
   public:
 	using duration = std::chrono::nanoseconds;
 	using average_duration = std::chrono::duration<double, std::nano>;
 
-	/// Indexed by node id, including empty entries for nodes on which this stage did not occur.
-	/// Shared clock readings are on the calibrated timeline. Local readings are offsets from the node's submit (host) or command_submit (device).
+	aggregate_duration() = default;
+	explicit aggregate_duration(std::vector<std::optional<duration>> values) : m_values(std::move(values)) {}
+
+	/// Indexed by node id, including empty entries for nodes on which one of the stages did not occur.
 	const std::vector<std::optional<duration>>& values() const { return m_values; }
 
-	size_t count() const;
-	std::optional<duration> first() const;
-	std::optional<duration> last() const;
+	/// The number of nodes that have a value.
+	size_t num_readings() const;
+
+	std::optional<duration> min() const;
+	std::optional<duration> max() const;
 	std::optional<average_duration> mean() const;
 	std::optional<average_duration> median() const;
 
-	/// Subtract the original readings on each node where both stages occurred, including across different submissions.
-	/// Throws std::invalid_argument if the clocks or node counts do not match.
-	aggregate_timestamp operator-(const aggregate_timestamp& earlier) const;
+  private:
+	std::vector<std::optional<duration>> m_values;
+};
+
+/// The timestamp of one stage on each participating node. Instantiated for `host_timestamp` and `device_timestamp`.
+template <typename Timestamp>
+class aggregate_timestamp {
+  public:
+	/// Indexed by node id, including empty entries for nodes on which this stage did not occur.
+	/// With shared clocks, all readings are on the common timeline. With local clocks every node reports its own clock,
+	/// so readings of different nodes are unrelated. Subtract two aggregates to compare readings node by node.
+	const std::vector<std::optional<Timestamp>>& values() const { return m_values; }
+
+	/// The number of nodes on which this stage occurred.
+	size_t num_readings() const;
+
+	/// The earliest and the latest reading on any node, or empty if no node has one. Both require shared clocks and throw std::logic_error otherwise.
+	std::optional<Timestamp> first() const;
+	std::optional<Timestamp> last() const;
+
+	/// Time elapsed since `earlier` on each node where both stages occurred. The operands can belong to different submissions.
+	/// Each difference is taken on the node's original clock readings, so it is unaffected by the calibration of shared clocks.
+	/// Throws std::invalid_argument if the clock modes or node counts do not match.
+	aggregate_duration operator-(const aggregate_timestamp& earlier) const;
+
+	/// Place device timestamps on the host timeline to compare them with host timestamps. See `event_profile::to_host_time` for the accuracy.
+	/// Requires shared clocks, throws std::logic_error otherwise.
+	aggregate_timestamp<host_timestamp> to_host_time() const
+	    requires std::same_as<Timestamp, device_timestamp>;
 
   private:
 	friend struct aggregated_event;
-	enum class domain { shared, local_host, local_device, interval };
-	domain m_domain = domain::interval;
-	std::vector<std::optional<duration>> m_values;
-	std::vector<std::optional<duration>> m_local_readings;
+	template <typename>
+	friend class aggregate_timestamp;
+
+	bool m_shared = false;
+	std::vector<std::optional<Timestamp>> m_values;
+	/// The underlying readings of each node's own clock where these differ from `m_values`, i.e. for shared clocks.
+	/// Empty after a conversion between timelines, which has no such reading.
+	std::vector<std::optional<std::chrono::nanoseconds>> m_clock_readings;
 };
 
 /// Measurements from one submission on all nodes.
-struct aggregated_event : event_timestamps<aggregate_timestamp> {
+struct aggregated_event : event_timestamps<aggregate_timestamp<host_timestamp>, aggregate_timestamp<device_timestamp>> {
 	/// Build statistics from completed profiles in node order, as returned by aggregate_event.
 	explicit aggregated_event(std::vector<event_profile> profiles);
 

@@ -19,13 +19,13 @@
 
 namespace celerity::detail {
 
-using ns = std::chrono::nanoseconds;
-
-static void record_first(std::optional<ns>& field, const ns time) {
+template <typename Timestamp>
+static void record_first(std::optional<Timestamp>& field, const Timestamp time) {
 	if(!field || *field > time) { field = time; }
 }
 
-static void record_last(std::optional<ns>& field, const ns time) {
+template <typename Timestamp>
+static void record_last(std::optional<Timestamp>& field, const Timestamp time) {
 	if(!field || *field < time) { field = time; }
 }
 
@@ -147,6 +147,11 @@ void instruction_profiler::retire(const instruction_id iid, async_event* const e
 } // namespace celerity::detail
 
 namespace celerity::experimental {
+
+host_timestamp event_profile::to_host_time(const device_timestamp time) const {
+	if(!calibration) { throw std::logic_error("Device timestamps can only be placed on the host timeline with shared profiling clocks."); }
+	return host_timestamp(time.time_since_epoch()); // already mapped at submission, the types only keep the two origins apart
+}
 
 std::optional<event_profile> local_event::try_get_profiling_info() const {
 	if(!valid()) { throw std::logic_error("Cannot query an empty local_event. Call experimental::enable_profiling() before the runtime starts."); }
