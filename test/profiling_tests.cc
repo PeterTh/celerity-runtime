@@ -476,6 +476,77 @@ TEST_CASE_METHOD(test_utils::runtime_fixture, "aggregation flushes lookahead wit
 	CHECK(runtime_testspy::get_latest_epoch_reached(runtime::get_instance()) == epoch);
 }
 
+TEST_CASE_METHOD(test_utils::runtime_fixture, "a blocking query flushes lookahead and waits only for its own submission", "[profiling]") {
+	std::promise<void> release;
+	auto gate = release.get_future();
+	cx::enable_profiling(cx::profiling_clock::local);
+	queue q;
+	cx::set_lookahead(q, cx::lookahead::infinite);
+	q.wait();
+	const auto epoch = runtime_testspy::get_latest_epoch_reached(runtime::get_instance());
+	CHECK_THROWS_AS(cx::local_event{}.get_profiling_info(), std::logic_error);
+
+	buffer<int, 1> buf(64);
+	const auto write = submit_write(q, buf);
+	const auto blocked = q.submit([&](handler& cgh) {
+		accessor r{buf, cgh, access::all{}, read_only_host_task};
+		cgh.host_task(on_master_node, [=, &gate] {
+			(void)r;
+			gate.wait_for(5s); // finite to avoid hanging on regression
+		});
+	});
+	CHECK_FALSE(write.try_get_profiling_info());
+
+	const auto info = write.get_profiling_info();
+	const auto premature = blocked.try_get_profiling_info();
+	release.set_value();
+	CHECK_FALSE(premature);
+	check_build_timestamps(info);
+	CHECK(info.kernels.size() == runtime_testspy::get_num_local_devices(runtime::get_instance()));
+	CHECK(info.complete == write.try_get_profiling_info()->complete);
+
+	const auto reader = blocked.get_profiling_info();
+	CHECK(reader.host_task_start >= info.kernel_submit_end);
+	CHECK(reader.complete >= info.complete);
+	CHECK(runtime_testspy::get_latest_epoch_reached(runtime::get_instance()) == epoch);
+
+	// A completed profile needs neither the scheduler nor the application thread.
+	CHECK(std::async(std::launch::async, [&] { return write.get_profiling_info().complete; }).get() == info.complete);
+}
+
+TEST_CASE_METHOD(test_utils::runtime_fixture, "a batch aggregates several submissions in the requested order", "[profiling]") {
+	cx::enable_profiling();
+	queue q;
+	cx::set_lookahead(q, cx::lookahead::infinite);
+	buffer<int, 1> buf(64);
+	const auto a = submit_write(q, buf);
+	const auto b = submit_host_task(q);
+	const auto c = submit_write(q, buf);
+	CHECK_FALSE(c.try_get_profiling_info());
+
+	const auto batch = cx::aggregate_events({c, a, b});
+	REQUIRE(batch.size() == 3);
+	const std::vector<cx::local_event> order{c, a, b};
+	for(size_t i = 0; i < batch.size(); ++i) {
+		const auto local = order[i].try_get_profiling_info();
+		REQUIRE(local);
+		REQUIRE(batch[i].profiles().size() == 1);
+		CHECK(batch[i].profiles()[0].task_id == local->task_id);
+		CHECK(batch[i].complete.first() == local->complete);
+		CHECK(batch[i].profiles()[0].kernels.size() == local->kernels.size());
+	}
+	CHECK(batch[0].profiles()[0].task_id > batch[1].profiles()[0].task_id);
+	CHECK(batch[2].host_task_end.num_readings() == 1);
+	CHECK(batch[2].command_start.num_readings() == 0);
+	// Each device executes the second write after the first, although launches on different devices can overlap.
+	CHECK((batch[0].command_end - batch[1].command_start).min() > 0ns);
+
+	CHECK(cx::aggregate_events(order).size() == 3);
+	CHECK(cx::aggregate_events({}).empty());
+	CHECK_THROWS_AS(cx::aggregate_events({a, cx::local_event{}}), std::logic_error);
+	CHECK(cx::aggregate_event(a).complete.first() == batch[1].complete.first());
+}
+
 TEST_CASE_METHOD(test_utils::runtime_fixture, "events retain the calibration in effect when submitted", "[profiling]") {
 	cx::enable_profiling();
 	queue q;

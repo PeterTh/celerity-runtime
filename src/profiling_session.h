@@ -7,6 +7,7 @@
 
 #include <chrono>
 #include <memory>
+#include <span>
 #include <vector>
 
 #include <sycl/sycl.hpp>
@@ -32,7 +33,7 @@ class profiling_session {
 
 	experimental::profiling_clock get_mode() const { return m_mode; }
 	std::shared_ptr<submission_profile> begin_submission() const;
-	experimental::aggregated_event aggregate(runtime& rt, const std::shared_ptr<submission_profile>& profile) const;
+	std::vector<experimental::aggregated_event> aggregate(runtime& rt, std::span<const std::shared_ptr<submission_profile>> profiles) const;
 	void recalibrate(const std::vector<sycl::device>& devices);
 
   private:

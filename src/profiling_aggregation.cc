@@ -233,14 +233,23 @@ namespace experimental {
 		transpose(command_end, &event_profile::command_end, device_reading(&kernel_profile::raw_command_end, true));
 	}
 
-	aggregated_event aggregate_event(const local_event& event) {
-		if(!detail::runtime::has_instance()) { throw std::logic_error("Cannot aggregate an event without a Celerity runtime."); }
-		return detail::runtime::get_instance().aggregate_event(event.m_profile);
+	std::vector<aggregated_event> aggregate_events(const std::span<const local_event> events) {
+		if(!detail::runtime::has_instance()) { throw std::logic_error("Cannot aggregate events without a Celerity runtime."); }
+		std::vector<std::shared_ptr<detail::submission_profile>> profiles;
+		profiles.reserve(events.size());
+		for(const auto& event : events) {
+			profiles.push_back(event.m_profile);
+		}
+		return detail::runtime::get_instance().aggregate_events(profiles);
 	}
+
+	aggregated_event aggregate_event(const local_event& event) { return std::move(aggregate_events(std::span(&event, 1)).front()); }
 
 } // namespace experimental
 
 namespace detail {
+
+	using profile_span = std::span<const std::shared_ptr<submission_profile>>;
 
 #if CELERITY_ENABLE_MPI
 	namespace {
@@ -331,39 +340,82 @@ namespace detail {
 			return received;
 		}
 
-		// Validate on all ranks before waiting. A mismatched task might itself require communication from a rank still holding it in lookahead.
-		bool check_submission(const MPI_Comm comm, const size_t num_nodes, const submission_profile* const profile) {
-			constexpr auto invalid = std::numeric_limits<uint64_t>::max();
-			const auto tid = profile != nullptr ? profile->data.task_id : invalid;
-			const bool local_pending = profile != nullptr && !profile->is_ready();
-			const auto requests = gather_metadata(comm, num_nodes, std::array<uint64_t, 2>{tid, static_cast<uint64_t>(local_pending)});
-			bool pending = false;
-			for(size_t i = 0; i < num_nodes; ++i) {
-				if(requests[2 * i] == invalid || requests[2 * i] != tid) {
-					throw std::logic_error("All nodes must aggregate valid events for the same submission.");
-				}
-				pending |= requests[2 * i + 1] != 0;
+		// An order-dependent digest lets all nodes compare their requests with a fixed number of words.
+		uint64_t digest_submissions(const profile_span profiles) {
+			uint64_t digest = 0xcbf29ce484222325u;
+			for(const auto& profile : profiles) {
+				digest = (digest ^ (profile ? profile->data.task_id : 0)) * 0x100000001b3u;
 			}
-			return pending;
+			return digest;
 		}
 
-		std::vector<experimental::event_profile> gather_profiles(
-		    const MPI_Comm comm, const size_t num_nodes, submission_profile& profile, const experimental::profiling_clock mode) {
-			std::vector<uint64_t> send;
+		// Each event is preceded by its length. The total is at least one word unless the batch is empty, so zero can report a failure.
+		struct packed_batch {
+			std::vector<uint64_t> words;
 			std::exception_ptr error;
+
+			uint64_t size() const { return error ? 0 : words.size(); }
+		};
+
+		packed_batch pack_batch(const profile_span profiles) {
+			packed_batch batch;
 			try {
-				send = pack_profile(profile.get());
-			} catch(...) { error = std::current_exception(); }
+				for(const auto& profile : profiles) {
+					const auto words = pack_profile(profile->get());
+					batch.words.push_back(words.size());
+					batch.words.insert(batch.words.end(), words.begin(), words.end());
+				}
+			} catch(...) { batch.error = std::current_exception(); }
+			return batch;
+		}
+
+		std::vector<experimental::aggregated_event> gather_profiles(
+		    const MPI_Comm comm, const size_t num_nodes, const profile_span profiles, const experimental::profiling_clock mode, runtime& rt) {
+			constexpr uint64_t invalid = 1;
+			constexpr uint64_t pending = 2;
+			uint64_t local_state = 0;
+			for(const auto& profile : profiles) {
+				if(!profile) {
+					local_state |= invalid;
+				} else if(!profile->is_ready()) {
+					local_state |= pending;
+				}
+			}
+
+			// A node whose submissions have completed announces its payload size right away, which saves a collective operation in the common case.
+			packed_batch send;
+			if(local_state == 0) { send = pack_batch(profiles); }
+
+			// Validate on all nodes before waiting. A mismatched task might itself require communication from a node still holding it in lookahead.
+			const auto digest = digest_submissions(profiles);
+			const auto requests = gather_metadata(comm, num_nodes, std::array<uint64_t, 4>{profiles.size(), digest, local_state, send.size()});
+			bool any_pending = false;
+			std::vector<uint64_t> sizes(num_nodes);
+			for(size_t i = 0; i < num_nodes; ++i) {
+				if(requests[4 * i] != profiles.size() || requests[4 * i + 1] != digest || (requests[4 * i + 2] & invalid) != 0) {
+					throw std::logic_error("All nodes must aggregate valid events for the same submissions in the same order.");
+				}
+				any_pending |= (requests[4 * i + 2] & pending) != 0;
+				sizes[i] = requests[4 * i + 3];
+			}
+			if(profiles.empty()) return {};
+
+			if(any_pending) {
+				rt.flush_scheduler();
+				for(const auto& profile : profiles) {
+					profile->wait();
+				}
+				if(local_state != 0) { send = pack_batch(profiles); }
+				sizes = gather_metadata(comm, num_nodes, std::array{send.size()});
+			}
 
 			// A zero size reports an extraction error to the other nodes, so none of them will wait in Allgatherv.
-			const uint64_t local_size = send.size();
-			const auto sizes = gather_metadata(comm, num_nodes, std::array{local_size});
 			std::vector<int> counts(num_nodes);
 			std::vector<int> offsets(num_nodes);
 			int total = 0;
 			for(size_t i = 0; i < num_nodes; ++i) {
 				if(sizes[i] == 0) {
-					if(error) std::rethrow_exception(error);
+					if(send.error) std::rethrow_exception(send.error);
 					throw std::runtime_error("Failed to query profiling data on another node.");
 				}
 				if(sizes[i] > static_cast<uint64_t>(std::numeric_limits<int>::max() - total)) {
@@ -375,32 +427,51 @@ namespace detail {
 			}
 
 			std::vector<uint64_t> received(total);
-			MPI_Allgatherv(send.data(), static_cast<int>(local_size), MPI_UINT64_T, received.data(), counts.data(), offsets.data(), MPI_UINT64_T, comm);
-			std::vector<experimental::event_profile> profiles;
-			profiles.reserve(num_nodes);
+			MPI_Allgatherv(
+			    send.words.data(), static_cast<int>(send.words.size()), MPI_UINT64_T, received.data(), counts.data(), offsets.data(), MPI_UINT64_T, comm);
+
+			// Every node sent its events in the same order, so advance one cursor per node.
+			std::vector<std::span<const uint64_t>> remaining(num_nodes);
 			for(size_t i = 0; i < num_nodes; ++i) {
-				profiles.push_back(unpack_profile(std::span(received).subspan(offsets[i], counts[i]), i, profile.data.task_id, mode));
+				remaining[i] = std::span(received).subspan(offsets[i], counts[i]);
 			}
-			return profiles;
+			std::vector<experimental::aggregated_event> events;
+			events.reserve(profiles.size());
+			for(const auto& profile : profiles) {
+				std::vector<experimental::event_profile> node_profiles;
+				node_profiles.reserve(num_nodes);
+				for(size_t i = 0; i < num_nodes; ++i) {
+					const auto length = remaining[i].front();
+					node_profiles.push_back(unpack_profile(remaining[i].subspan(1, length), i, profile->data.task_id, mode));
+					remaining[i] = remaining[i].subspan(1 + length);
+				}
+				events.emplace_back(std::move(node_profiles));
+			}
+			return events;
 		}
 
 	} // namespace
 #endif
 
-	experimental::aggregated_event profiling_session::aggregate(runtime& rt, const std::shared_ptr<submission_profile>& profile) const {
-		bool pending = profile && !profile->is_ready();
+	std::vector<experimental::aggregated_event> profiling_session::aggregate(runtime& rt, const profile_span profiles) const {
 #if CELERITY_ENABLE_MPI
-		if(m_communicator) { pending = check_submission(m_communicator->get_native(), m_num_nodes, profile.get()); }
+		if(m_communicator) { return gather_profiles(m_communicator->get_native(), m_num_nodes, profiles, m_mode, rt); }
 #endif
-		if(!profile) { throw std::logic_error("Cannot aggregate an empty local_event."); }
-		if(pending) {
-			rt.flush_scheduler();
-			profile->wait();
+		if(std::any_of(profiles.begin(), profiles.end(), [](const auto& profile) { return profile == nullptr; })) {
+			throw std::logic_error("Cannot aggregate an empty local_event.");
 		}
-#if CELERITY_ENABLE_MPI
-		if(m_communicator) { return experimental::aggregated_event(gather_profiles(m_communicator->get_native(), m_num_nodes, *profile, m_mode)); }
-#endif
-		return experimental::aggregated_event({profile->get()});
+		if(std::any_of(profiles.begin(), profiles.end(), [](const auto& profile) { return !profile->is_ready(); })) {
+			rt.flush_scheduler();
+			for(const auto& profile : profiles) {
+				profile->wait();
+			}
+		}
+		std::vector<experimental::aggregated_event> events;
+		events.reserve(profiles.size());
+		for(const auto& profile : profiles) {
+			events.emplace_back(std::vector{profile->get()});
+		}
+		return events;
 	}
 
 } // namespace detail

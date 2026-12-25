@@ -4,8 +4,10 @@
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
+#include <initializer_list>
 #include <memory>
 #include <optional>
+#include <span>
 #include <utility>
 #include <vector>
 
@@ -198,9 +200,15 @@ class local_event {
 	/// Return an empty optional while local work is pending. This never flushes the scheduler. Throws std::logic_error for an invalid event.
 	[[nodiscard]] std::optional<event_profile> try_get_profiling_info() const;
 
+	/// Wait until this node has completed its part of the submission and return its profile. Throws std::logic_error for an invalid event.
+	/// Unlike `aggregate_event`, this involves no other node and no queue-wide synchronization. While local work is pending, call it on the
+	/// application thread, because it flushes the scheduler lookahead of this node. Work that depends on other nodes completes only when they
+	/// execute their part, for which they may have to flush as well.
+	[[nodiscard]] event_profile get_profiling_info() const;
+
   private:
 	friend class celerity::queue;
-	friend aggregated_event aggregate_event(const local_event& event);
+	friend std::vector<aggregated_event> aggregate_events(std::span<const local_event> events);
 	explicit local_event(std::shared_ptr<detail::submission_profile> profile) : m_profile(std::move(profile)) {}
 
 	std::shared_ptr<detail::submission_profile> m_profile;
@@ -209,6 +217,13 @@ class local_event {
 /// Collectively obtain a completed profile on all nodes. Call on the application thread for the same submission on every node.
 /// This can flush scheduler lookahead and waits for the selected submission without inserting a queue-wide synchronization.
 [[nodiscard]] aggregated_event aggregate_event(const local_event& event);
+
+/// Collectively obtain the completed profiles of several submissions at the communication cost of one. The result has one entry per event.
+/// Call on the application thread with the same submissions in the same order on every node.
+[[nodiscard]] std::vector<aggregated_event> aggregate_events(std::span<const local_event> events);
+[[nodiscard]] inline std::vector<aggregated_event> aggregate_events(const std::initializer_list<local_event> events) {
+	return aggregate_events(std::span(events.begin(), events.size()));
+}
 
 /// Collectively resample the shared clocks. Existing submissions retain their original calibration.
 void recalibrate_profiling_clocks(queue& q);

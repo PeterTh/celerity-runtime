@@ -8,6 +8,7 @@
 
 #include <memory>
 #include <optional>
+#include <span>
 
 
 namespace celerity {
@@ -46,7 +47,7 @@ namespace detail {
 		/// Returns null unless this runtime profiles submissions.
 		std::shared_ptr<submission_profile> begin_profiling();
 
-		experimental::aggregated_event aggregate_event(const std::shared_ptr<submission_profile>& profile);
+		std::vector<experimental::aggregated_event> aggregate_events(std::span<const std::shared_ptr<submission_profile>> profiles);
 
 		void recalibrate_profiling_clocks();
 

@@ -519,6 +519,31 @@ namespace detail {
 		CHECK(hosts.complete.num_readings() == num_nodes);
 		CHECK((hosts.host_task_end - reads.host_task_end).num_readings() == 1);
 		CHECK((reads.network_end - writes.kernel_submit_begin).num_readings() == num_nodes);
+
+		// A batch returns the same profiles as individual aggregations, and also waits for submissions that are still held back.
+		const auto late = q.submit([](handler& cgh) { cgh.host_task(experimental::collective, [](experimental::collective_partition) {}); });
+		const auto batch = cx::aggregate_events({host, late, writer, reader});
+		REQUIRE(batch.size() == 4);
+		const std::vector<const cx::aggregated_event*> individual{&hosts, nullptr, &writes, &reads};
+		for(size_t e = 0; e < batch.size(); ++e) {
+			REQUIRE(batch[e].profiles().size() == num_nodes);
+			for(size_t i = 0; i < num_nodes; ++i) {
+				const auto& p = batch[e].profiles()[i];
+				CHECK(p.node_id == i);
+				if(individual[e] == nullptr) continue;
+				const auto& expected = individual[e]->profiles()[i];
+				CHECK(p.task_id == expected.task_id);
+				CHECK(p.submit == expected.submit);
+				CHECK(p.complete == expected.complete);
+				CHECK(p.command_end == expected.command_end);
+				CHECK(p.network_end == expected.network_end);
+				REQUIRE(p.kernels.size() == expected.kernels.size());
+				if(!p.kernels.empty()) { CHECK(p.kernels.back().raw_command_end == expected.kernels.back().raw_command_end); }
+			}
+		}
+		CHECK(batch[1].host_task_end.num_readings() == num_nodes);
+		CHECK(batch[1].profiles()[0].task_id > hosts.profiles()[0].task_id);
+		CHECK(cx::aggregate_events({}).empty());
 	}
 
 	TEST_CASE_METHOD(test_utils::runtime_fixture, "profiling tracks split receives and reductions on the consuming submission", "[profiling]") {
@@ -583,12 +608,19 @@ namespace detail {
 		const auto b = q.submit([](handler& cgh) { cgh.host_task(on_master_node, [] {}); });
 		CHECK_THROWS_AS(cx::aggregate_event(nid == 0 ? a : b), std::logic_error);
 		CHECK_THROWS_AS(cx::aggregate_event(nid == 0 ? a : cx::local_event{}), std::logic_error);
+		const std::vector<cx::local_event> forward{a, b};
+		const std::vector<cx::local_event> reverse{b, a};
+		const std::vector<cx::local_event> single{a};
+		CHECK_THROWS_AS(cx::aggregate_events(nid == 0 ? forward : reverse), std::logic_error);
+		CHECK_THROWS_AS(cx::aggregate_events(nid == 0 ? forward : single), std::logic_error);
+		CHECK_THROWS_AS(cx::aggregate_events(nid == 0 ? single : std::vector<cx::local_event>{}), std::logic_error);
+		CHECK(cx::aggregate_events(reverse).size() == 2);
 		// If a single node fails to extract its SYCL timestamps, the other nodes must also return from the collective.
 		const auto failed = rt.begin_profiling();
-		if(nid == 0) { failed->kernels.push_back({0, make_complete_event()}); }
+		if(nid == 0) { failed->kernels.emplace_back().event = make_complete_event(); }
 		failed->all_batches_received = true;
 		failed->complete_if_ready();
-		CHECK_THROWS_AS(rt.aggregate_event(failed), std::runtime_error);
+		CHECK_THROWS_AS(rt.aggregate_events(std::vector{failed}), std::runtime_error);
 		CHECK(cx::aggregate_event(a).host_task_end.num_readings() == 1);
 	}
 

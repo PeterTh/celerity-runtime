@@ -159,6 +159,16 @@ std::optional<event_profile> local_event::try_get_profiling_info() const {
 	return m_profile->get();
 }
 
+event_profile local_event::get_profiling_info() const {
+	if(!valid()) { throw std::logic_error("Cannot query an empty local_event. Call experimental::enable_profiling() before the runtime starts."); }
+	if(!m_profile->is_ready()) {
+		// All submissions complete before the runtime shuts down, so a pending profile implies a live runtime.
+		detail::runtime::get_instance().flush_scheduler();
+		m_profile->wait();
+	}
+	return m_profile->get();
+}
+
 void enable_profiling(const profiling_clock clock) { detail::runtime::request_profiling(clock); }
 
 void recalibrate_profiling_clocks(queue& /* q */) { detail::runtime::get_instance().recalibrate_profiling_clocks(); }

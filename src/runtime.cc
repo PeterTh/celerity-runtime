@@ -800,8 +800,8 @@ namespace detail {
 
 	std::shared_ptr<submission_profile> runtime::begin_profiling() { return m_impl->begin_profiling(); }
 
-	experimental::aggregated_event runtime::aggregate_event(const std::shared_ptr<submission_profile>& profile) {
-		return m_impl->get_profiling_session().aggregate(*this, profile);
+	std::vector<experimental::aggregated_event> runtime::aggregate_events(const std::span<const std::shared_ptr<submission_profile>> profiles) {
+		return m_impl->get_profiling_session().aggregate(*this, profiles);
 	}
 
 	void runtime::recalibrate_profiling_clocks() { m_impl->recalibrate_profiling_clocks(); }
