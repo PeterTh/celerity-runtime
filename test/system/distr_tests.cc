@@ -449,7 +449,8 @@ namespace detail {
 	TEST_CASE_METHOD(test_utils::runtime_fixture, "profiling includes send-only and idle nodes", "[profiling]") {
 		namespace cx = experimental;
 		const auto clock = GENERATE(cx::profiling_clock::shared, cx::profiling_clock::local);
-		queue q{property::queue::enable_profiling{}, clock};
+		cx::enable_profiling(clock);
+		queue q;
 		const auto num_nodes = runtime_testspy::get_num_nodes(runtime::get_instance());
 		const auto nid = runtime_testspy::get_local_nid(runtime::get_instance());
 		if(num_nodes < 2) { SKIP("Test needs at least 2 participating nodes"); }
@@ -522,7 +523,8 @@ namespace detail {
 
 	TEST_CASE_METHOD(test_utils::runtime_fixture, "profiling tracks split receives and reductions on the consuming submission", "[profiling]") {
 		namespace cx = experimental;
-		queue q{property::queue::enable_profiling{}};
+		cx::enable_profiling();
+		queue q;
 		const auto num_nodes = runtime_testspy::get_num_nodes(runtime::get_instance());
 		if(num_nodes < 2) { SKIP("Test needs at least 2 participating nodes"); }
 		buffer<int, 2> buf(range(64, 64));
@@ -554,13 +556,29 @@ namespace detail {
 
 	TEST_CASE_METHOD(test_utils::runtime_fixture, "all nodes reject mismatched or empty events and can continue profiling", "[profiling]") {
 		namespace cx = experimental;
-		runtime::init(nullptr, nullptr);
+		int num_ranks = 0;
+		int rank = 0;
+		MPI_Comm_size(MPI_COMM_WORLD, &num_ranks);
+		MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+		if(num_ranks < 2) {
+			queue q;
+			SKIP("Test needs at least 2 participating nodes");
+		}
+
+		// The runtime does not start anywhere unless all nodes agree, so no node is left waiting in a collective operation.
+		const auto mismatch = GENERATE(values<std::pair<int, int>>({{0, 1}, {1, 2}, {0, 2}}));
+		const auto request = [&](const int selection) {
+			if(selection == 1) { cx::enable_profiling(cx::profiling_clock::shared); }
+			if(selection == 2) { cx::enable_profiling(cx::profiling_clock::local); }
+		};
+		request(rank == 0 ? mismatch.first : mismatch.second);
+		CHECK_THROWS_AS(runtime::init(nullptr, nullptr), std::logic_error);
+		CHECK_FALSE(runtime::has_instance());
+
+		cx::enable_profiling(cx::profiling_clock::local);
+		queue q;
 		auto& rt = runtime::get_instance();
-		if(runtime_testspy::get_num_nodes(rt) < 2) { SKIP("Test needs at least 2 participating nodes"); }
 		const auto nid = runtime_testspy::get_local_nid(rt);
-		const auto clock = nid == 0 ? cx::profiling_clock::shared : cx::profiling_clock::local;
-		CHECK_THROWS_AS((queue{property::queue::enable_profiling{}, clock}), std::logic_error);
-		queue q{property::queue::enable_profiling{}, cx::profiling_clock::local};
 		const auto a = q.submit([](handler& cgh) { cgh.host_task(on_master_node, [] {}); });
 		const auto b = q.submit([](handler& cgh) { cgh.host_task(on_master_node, [] {}); });
 		CHECK_THROWS_AS(cx::aggregate_event(nid == 0 ? a : b), std::logic_error);

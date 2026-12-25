@@ -13,7 +13,8 @@ int main() {
 	constexpr size_t size = 4096;
 	constexpr int iterations = 10;
 	int sum = 0;
-	celerity::queue q{celerity::property::queue::enable_profiling{}};
+	cx::enable_profiling(); // before the runtime starts
+	celerity::queue q;
 	celerity::buffer<int, 1> data(size);
 	q.submit([&](celerity::handler& cgh) {
 		celerity::accessor out{data, cgh, celerity::access::one_to_one{}, celerity::write_only, celerity::no_init};

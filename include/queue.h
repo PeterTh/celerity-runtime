@@ -8,13 +8,11 @@
 #include "profiling.h"
 #include "ranges.h"
 #include "runtime.h"
-#include "sycl_wrappers.h"
 #include "tracy.h"
 #include "types.h"
 
 #include <future>
 #include <memory>
-#include <optional>
 #include <utility>
 
 
@@ -34,20 +32,16 @@ class queue {
 	/// Constructs a queue which distributes work across all devices associated with the runtime.
 	///
 	/// To manually select a subset of devices in the system, call `runtime::init` with an appropriate selector before constructing the first Celerity object.
-	queue() : m_tracker(std::make_shared<tracker>(std::nullopt)) {}
+	queue() : m_tracker(std::make_shared<tracker>()) {}
 
-	/// Enable submission profiling. The first queue fixes the profiling setting and clock mode for the lifetime of the runtime.
-	/// Construct corresponding queues on every node. The default shared clock is calibrated collectively during construction.
-	explicit queue(property::queue::enable_profiling /* profiling */, const experimental::profiling_clock clock = experimental::profiling_clock::shared)
-	    : m_tracker(std::make_shared<tracker>(clock)) {}
-
-	/// Submits a command group to the queue. Returns an empty local event unless profiling was enabled at construction.
+	/// Submits a command group to the queue. Returns an empty local event unless `experimental::enable_profiling` was called before the runtime started.
 	/// Discarding the event does not wait for execution.
 	template <typename CGF>
-	experimental::local_event submit(CGF&& cgf) {
+	experimental::local_event submit(CGF&& cgf) { // NOLINT(readability-convert-member-functions-to-static)
+		// (Note while this function could be made static, it must not be! Otherwise we can't be sure the runtime has been initialized.)
 		CELERITY_DETAIL_TRACY_ZONE_SCOPED("queue::submit", queue_submit);
 		auto& rt = detail::runtime::get_instance();
-		auto profile = m_tracker->profiling ? rt.begin_profiling() : nullptr;
+		auto profile = rt.begin_profiling(); // null unless the runtime profiles submissions
 		auto cg = detail::invoke_command_group_function(std::forward<CGF>(cgf));
 		[[maybe_unused]] const auto tid = rt.submit(std::move(cg), profile);
 		CELERITY_DETAIL_TRACY_ZONE_NAME("T{} submit", tid);
@@ -106,12 +100,10 @@ class queue {
 	/// A `tracker` instance is shared by all copies of this `queue` via a `std::shared_ptr` to implement (SYCL) reference semantics.
 	/// It notifies the runtime of queue creation and destruction, which might trigger runtime initialization if it is the first such object.
 	struct tracker {
-		const bool profiling;
-
-		explicit tracker(const std::optional<experimental::profiling_clock> clock) : profiling(clock.has_value()) {
+		tracker() {
 			CELERITY_DETAIL_TRACY_ZONE_SCOPED("queue::queue", queue_ctor);
 			if(!detail::runtime::has_instance()) { detail::runtime::init(nullptr, nullptr, detail::auto_select_devices{}); }
-			detail::runtime::get_instance().create_queue(clock);
+			detail::runtime::get_instance().create_queue();
 		}
 
 		tracker(const tracker&) = delete;

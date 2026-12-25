@@ -68,6 +68,7 @@ void runtime_testspy::test_case_enter() {
 	assert(runtime::s_test_mode && !runtime::s_test_active && runtime::s_mpi_initialized && !runtime::has_instance());
 	runtime::s_test_active = true;
 	runtime::s_test_runtime_was_instantiated = false;
+	runtime::s_requested_profiling.reset();
 }
 
 bool runtime_testspy::test_runtime_was_instantiated() {
@@ -78,6 +79,7 @@ bool runtime_testspy::test_runtime_was_instantiated() {
 void runtime_testspy::test_case_exit() {
 	assert(runtime::s_test_mode && runtime::s_test_active);
 	runtime::shutdown();
+	runtime::s_requested_profiling.reset();
 	runtime::s_test_active = false;
 }
 

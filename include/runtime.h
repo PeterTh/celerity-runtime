@@ -28,6 +28,9 @@ namespace detail {
 
 		static bool has_instance() { return s_instance.m_impl != nullptr; }
 
+		/// Makes the next runtime instance profile all submissions. Throws if a running instance was started with a different setting.
+		static void request_profiling(experimental::profiling_clock clock);
+
 		static void shutdown();
 
 		static runtime& get_instance();
@@ -40,6 +43,7 @@ namespace detail {
 
 		task_id submit(raw_command_group&& cg, const std::shared_ptr<submission_profile>& profile = {});
 
+		/// Returns null unless this runtime profiles submissions.
 		std::shared_ptr<submission_profile> begin_profiling();
 
 		experimental::aggregated_event aggregate_event(const std::shared_ptr<submission_profile>& profile);
@@ -52,7 +56,7 @@ namespace detail {
 
 		task_id sync(detail::epoch_action action);
 
-		void create_queue(std::optional<experimental::profiling_clock> clock = std::nullopt);
+		void create_queue();
 
 		void destroy_queue();
 
@@ -85,6 +89,8 @@ namespace detail {
 		static bool s_test_mode;
 		static bool s_test_active;
 		static bool s_test_runtime_was_instantiated;
+
+		static std::optional<experimental::profiling_clock> s_requested_profiling; ///< consumed by the next init()
 
 		static void mpi_initialize_once(int* argc, char*** argv);
 		static void mpi_finalize_once();

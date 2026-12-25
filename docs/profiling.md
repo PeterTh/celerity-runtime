@@ -17,7 +17,8 @@ It is opt-in. The event and analysis APIs are experimental.
 namespace cx = celerity::experimental;
 
 int main() {
-    celerity::queue q{celerity::property::queue::enable_profiling{}};
+    cx::enable_profiling(); // before the runtime starts
+    celerity::queue q;
     celerity::buffer<int, 1> buf(4096);
     auto event = q.submit([&](celerity::handler& cgh) {
         celerity::accessor out{buf, cgh, celerity::access::one_to_one{}, celerity::write_only, celerity::no_init};
@@ -36,19 +37,19 @@ int main() {
 }
 ```
 
-The first queue fixes the setting and clock mode for the lifetime of the runtime, even if a buffer or
-`celerity::runtime::init` initialized it earlier. A later queue with conflicting settings throws
-`std::logic_error`, even after all earlier queues have been destroyed.
+Profiling is a property of the Celerity runtime, not of a queue. Call `cx::enable_profiling()` before the
+runtime starts, which is before `celerity::runtime::init` and before the first buffer, queue or host object
+is constructed. Every queue then returns profiled events. Once the runtime has started, the setting and the
+clock mode are fixed. A later call that asks for anything else throws `std::logic_error`.
 
-**Enable profiling on every node or on none of them.** Creating the first profiled queue is collective,
-including in local clock mode. Enabling profiling on only some nodes can deadlock. When all nodes enable
-profiling, the runtime checks that they selected the same clock mode.
+**Make the same call on every node, or on none of them.** The runtime compares the requests of all nodes
+when it starts and throws `std::logic_error` on every node if they differ.
 Profiling requires `sycl::aspect::queue_profiling` on all selected devices and is unavailable in dry runs.
 
-An ordinary `celerity::queue` returns an empty `cx::local_event` from `submit`. Its `valid()` returns false.
+Without the call, `submit` returns an empty `cx::local_event`. Its `valid()` returns false.
 Querying or aggregating an empty event throws `std::logic_error`. Diagnostic settings such as
 [`CELERITY_PROFILE_KERNEL` and Tracy](configuration.md#environment-variables-for-debugging-and-profiling)
-can enable backend timing independently. Only the queue property requests submission profiles.
+can enable backend timing independently. Only `cx::enable_profiling()` requests submission profiles.
 
 ## Read local results
 
@@ -139,10 +140,10 @@ for a loop that measures both iteration time and transfers to a host task.
 ## Choose a clock
 
 **Shared clocks** are the default. Timestamps estimate nanoseconds since profiling started on node zero.
-The first profiled queue samples offsets from node zero using eight round trips per peer. It also warms up
+Runtime startup samples offsets from node zero using eight round trips per peer. It also warms up
 a profiling queue and submits eight timed markers per local device. Each node uses the shortest round trip
-and the narrowest host submission interval for its backend clock. Calibration can be expensive, so construct
-the queue outside the timed region.
+and the narrowest host submission interval for its backend clock. Calibration can be expensive, so start
+the runtime outside the timed region.
 
 `profile.calibration` records the calibration age at submission and estimated `host_uncertainty` and
 `device_uncertainty`. The host estimate is half the shortest round trip to node zero, or zero on node zero.
@@ -152,10 +153,10 @@ Small apparent inversions are preserved. Add `host_origin` to a host timestamp t
 steady-clock reading. To refresh the estimates, call `cx::recalibrate_profiling_clocks(q)` collectively on the
 application thread. Earlier submissions keep their original calibration.
 
-**Local clocks** skip the clock sampling. Select them at construction.
+**Local clocks** skip the clock sampling. Select them when enabling profiling.
 
 ```cpp
-celerity::queue q{celerity::property::queue::enable_profiling{}, cx::profiling_clock::local};
+cx::enable_profiling(cx::profiling_clock::local);
 ```
 
 Host timestamps then use the local steady clock. Device timestamps use the SYCL backend clock. The epochs

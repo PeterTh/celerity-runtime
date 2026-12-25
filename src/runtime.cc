@@ -88,7 +88,7 @@ namespace detail {
 
 	class runtime::impl final : public runtime, private task_manager::delegate, private scheduler::delegate, private executor::delegate {
 	  public:
-		impl(int* argc, char** argv[], const devices_or_selector& user_devices_or_selector);
+		impl(int* argc, char** argv[], const devices_or_selector& user_devices_or_selector, std::optional<experimental::profiling_clock> profiling);
 
 		impl(const runtime::impl&) = delete;
 		impl(runtime::impl&&) = delete;
@@ -99,6 +99,8 @@ namespace detail {
 
 		task_id submit(raw_command_group&& cg, const std::shared_ptr<submission_profile>& profile);
 
+		std::optional<experimental::profiling_clock> get_profiling_mode() const;
+		std::shared_ptr<submission_profile> begin_profiling();
 		profiling_session& get_profiling_session();
 		void recalibrate_profiling_clocks();
 
@@ -108,7 +110,7 @@ namespace detail {
 
 		task_id sync(detail::epoch_action action);
 
-		void create_queue(std::optional<experimental::profiling_clock> clock);
+		void create_queue();
 
 		void destroy_queue();
 
@@ -149,7 +151,6 @@ namespace detail {
 		std::unique_ptr<profiling_session> m_profiling;
 
 		// track all instances of celerity::queue, celerity::buffer and celerity::host_object to sanity-check runtime destruction
-		bool m_queues_initialized = false;
 		size_t m_num_live_queues = 0;
 		std::unordered_set<buffer_id> m_live_buffers;
 		std::unordered_set<host_object_id> m_live_host_objects;
@@ -283,7 +284,26 @@ namespace detail {
 #endif // CELERITY_ENABLE_MPI
 	}
 
-	runtime::impl::impl(int* argc, char** argv[], const devices_or_selector& user_devices_or_selector) {
+	/// Every node takes part, whatever it requested itself, so that a mismatch is reported everywhere instead of blocking the nodes that enabled profiling
+	/// in their first collective profiling operation.
+	static void verify_collective_profiling_request(const std::optional<experimental::profiling_clock> request) {
+#if CELERITY_ENABLE_MPI
+		constexpr int off = 1;
+		constexpr int shared = 2;
+		constexpr int local = 4;
+		int modes = off;
+		if(request.has_value()) { modes = *request == experimental::profiling_clock::shared ? shared : local; }
+		MPI_Allreduce(MPI_IN_PLACE, &modes, 1, MPI_INT, MPI_BOR, MPI_COMM_WORLD);
+		if(modes != off && modes != shared && modes != local) {
+			throw std::logic_error("All nodes must make the same call to experimental::enable_profiling() before the runtime starts, or none of them.");
+		}
+#else
+		(void)request;
+#endif
+	}
+
+	runtime::impl::impl(
+	    int* argc, char** argv[], const devices_or_selector& user_devices_or_selector, const std::optional<experimental::profiling_clock> profiling) {
 		m_application_thread = std::this_thread::get_id();
 
 		m_cfg = std::make_unique<config>(argc, argv);
@@ -304,6 +324,9 @@ namespace detail {
 		MPI_Comm_size(MPI_COMM_WORLD, &world_size);
 		MPI_Comm_rank(MPI_COMM_WORLD, &world_rank);
 #endif
+
+		verify_collective_profiling_request(profiling);
+		if(profiling.has_value() && m_cfg->is_dry_run()) { throw std::runtime_error("Submission profiling is unavailable in dry runs."); }
 
 		host_config host_cfg;
 		if(m_cfg->is_dry_run()) {
@@ -363,6 +386,9 @@ namespace detail {
 		auto backend = make_sycl_backend(select_backend(sycl_backend_enumerator{}, devices), devices, backend_config);
 		const auto system = backend->get_system_info(); // backend is about to be moved
 
+		// Calibrate before starting the executor and scheduler threads, which a constructor that throws could not shut down again.
+		if(profiling.has_value()) { m_profiling = std::make_unique<profiling_session>(*profiling, m_local_nid, m_num_nodes, devices); }
+
 		if(m_cfg->is_dry_run()) {
 			m_exec = std::make_unique<dry_run_executor>(static_cast<executor::delegate*>(this));
 		} else {
@@ -373,6 +399,7 @@ namespace detail {
 #endif
 			m_exec = std::make_unique<live_executor>(std::move(backend), std::move(comm), static_cast<executor::delegate*>(this));
 		}
+		m_exec->init_backend(profiling.has_value() || m_cfg->should_enable_device_profiling());
 
 		if(m_cfg->should_record()) {
 			m_task_recorder = std::make_unique<task_recorder>();
@@ -494,7 +521,6 @@ namespace detail {
 	task_id runtime::impl::submit(raw_command_group&& cg, const std::shared_ptr<submission_profile>& profile) {
 		require_call_from_application_thread();
 		maybe_prune_task_graph();
-		assert(m_queues_initialized);
 		if(profile) { profile->data.task_build_begin = profile->mapping.now(); }
 		return m_task_mngr->generate_command_group_task(std::move(cg), profile);
 	}
@@ -620,24 +646,20 @@ namespace detail {
 		m_latest_horizon_reached = std::nullopt; // Any non-applied horizon is now behind the epoch and will therefore never become an epoch itself
 	}
 
-	void runtime::impl::create_queue(const std::optional<experimental::profiling_clock> clock) {
+	void runtime::impl::create_queue() {
 		require_call_from_application_thread();
-		if(!m_queues_initialized) {
-			if(clock) {
-				if(is_dry_run()) { throw std::runtime_error("Submission profiling is unavailable in dry runs."); }
-				m_profiling = std::make_unique<profiling_session>(*clock, m_local_nid, m_num_nodes, m_devices);
-			}
-			m_exec->init_backend(clock.has_value() || m_cfg->should_enable_device_profiling());
-			m_queues_initialized = true;
-		} else if(clock.has_value() != (m_profiling != nullptr) || (clock && *clock != m_profiling->get_mode())) {
-			throw std::logic_error("All queues in a Celerity runtime must use the same profiling setting and clock.");
-		}
 		++m_num_live_queues;
 	}
 
+	std::optional<experimental::profiling_clock> runtime::impl::get_profiling_mode() const {
+		return m_profiling ? std::optional(m_profiling->get_mode()) : std::nullopt;
+	}
+
+	std::shared_ptr<submission_profile> runtime::impl::begin_profiling() { return m_profiling ? m_profiling->begin_submission() : nullptr; }
+
 	profiling_session& runtime::impl::get_profiling_session() {
 		require_call_from_application_thread();
-		if(!m_profiling) { throw std::logic_error("Submission profiling is not enabled."); }
+		if(!m_profiling) { throw std::logic_error("Submission profiling is not enabled. Call experimental::enable_profiling() before the runtime starts."); }
 		return *m_profiling;
 	}
 
@@ -752,7 +774,9 @@ namespace detail {
 
 	void runtime::init(int* argc, char** argv[], const devices_or_selector& user_devices_or_selector) {
 		assert(!has_instance());
-		s_instance.m_impl = std::make_unique<runtime::impl>(argc, argv, user_devices_or_selector);
+		// A request applies to one runtime instance, including one that fails to start.
+		const auto profiling = std::exchange(s_requested_profiling, std::nullopt);
+		s_instance.m_impl = std::make_unique<runtime::impl>(argc, argv, user_devices_or_selector, profiling);
 		if(!s_test_mode) { atexit(shutdown); }
 	}
 
@@ -765,7 +789,16 @@ namespace detail {
 
 	task_id runtime::submit(raw_command_group&& cg, const std::shared_ptr<submission_profile>& profile) { return m_impl->submit(std::move(cg), profile); }
 
-	std::shared_ptr<submission_profile> runtime::begin_profiling() { return m_impl->get_profiling_session().begin_submission(); }
+	void runtime::request_profiling(const experimental::profiling_clock clock) {
+		if(!has_instance()) {
+			s_requested_profiling = clock;
+		} else if(s_instance.m_impl->get_profiling_mode() != clock) {
+			throw std::logic_error("Submission profiling is selected when the Celerity runtime starts. Call experimental::enable_profiling() before "
+			                       "runtime::init() and before constructing the first buffer, queue or host object.");
+		}
+	}
+
+	std::shared_ptr<submission_profile> runtime::begin_profiling() { return m_impl->begin_profiling(); }
 
 	experimental::aggregated_event runtime::aggregate_event(const std::shared_ptr<submission_profile>& profile) {
 		return m_impl->get_profiling_session().aggregate(*this, profile);
@@ -781,7 +814,7 @@ namespace detail {
 
 	task_id runtime::sync(detail::epoch_action action) { return m_impl->sync(action); }
 
-	void runtime::create_queue(const std::optional<experimental::profiling_clock> clock) { m_impl->create_queue(clock); }
+	void runtime::create_queue() { m_impl->create_queue(); }
 
 	void runtime::destroy_queue() { m_impl->destroy_queue(); }
 
@@ -810,6 +843,7 @@ namespace detail {
 	bool runtime::s_test_mode = false;
 	bool runtime::s_test_active = false;
 	bool runtime::s_test_runtime_was_instantiated = false;
+	std::optional<experimental::profiling_clock> runtime::s_requested_profiling;
 
 } // namespace detail
 } // namespace celerity

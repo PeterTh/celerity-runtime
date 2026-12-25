@@ -19,10 +19,6 @@ namespace property {
 	using sycl::property::no_init;
 }
 
-namespace property::queue {
-	using sycl::property::queue::enable_profiling;
-}
-
 namespace property::reduction {
 	using sycl::property::reduction::initialize_to_identity;
 }

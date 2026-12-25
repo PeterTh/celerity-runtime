@@ -16,49 +16,61 @@
 namespace celerity::detail {
 
 namespace cx = experimental;
-using property::queue::enable_profiling;
 using namespace std::chrono_literals;
 
-TEST_CASE_METHOD(test_utils::runtime_fixture, "ordinary queues do not expose profiling data", "[profiling]") {
+static cx::local_event submit_host_task(queue& q) {
+	return q.submit([](handler& cgh) { cgh.host_task(on_master_node, [] {}); });
+}
+
+TEST_CASE_METHOD(test_utils::runtime_fixture, "submissions are not profiled unless requested before the runtime starts", "[profiling]") {
 	const auto diagnostic = GENERATE("on", "off");
 	const env::scoped_test_environment env("CELERITY_PROFILE_KERNEL", diagnostic);
+	const bool explicit_init = GENERATE(false, true);
+	if(explicit_init) { runtime::init(nullptr, nullptr); }
 	queue q;
-	const auto event = q.submit([](handler& cgh) { cgh.host_task(on_master_node, [] {}); });
+	const auto event = submit_host_task(q);
 	CHECK_FALSE(event.valid());
 	CHECK_THROWS_AS(event.try_get_profiling_info(), std::logic_error);
 	CHECK_THROWS_AS(cx::aggregate_event(event), std::logic_error);
 	CHECK_THROWS_AS(cx::recalibrate_profiling_clocks(q), std::logic_error);
-	CHECK_THROWS_AS(queue{enable_profiling{}}, std::logic_error);
+	CHECK_THROWS_AS(cx::enable_profiling(), std::logic_error);
+	CHECK_FALSE(submit_host_task(q).valid());
 }
 
-TEST_CASE_METHOD(test_utils::runtime_fixture, "the first queue fixes the runtime's profiling settings", "[profiling]") {
-	SECTION("an ordinary queue fixes the setting even after its destruction") {
-		{ queue initial; }
-		CHECK_THROWS_AS(queue{enable_profiling{}}, std::logic_error);
+TEST_CASE_METHOD(test_utils::runtime_fixture, "profiling applies to every queue of the runtime", "[profiling]") {
+	const auto clock = GENERATE(cx::profiling_clock::shared, cx::profiling_clock::local);
+	cx::enable_profiling(clock);
+	SECTION("when a queue starts the runtime") {}
+	SECTION("when a buffer starts the runtime") { buffer<int, 1> buf(1); }
+	SECTION("when the runtime is started explicitly") { runtime::init(nullptr, nullptr); }
+
+	{
+		queue initial;
+		CHECK(submit_host_task(initial).valid());
 	}
-	SECTION("a buffer may precede the first queue") {
-		buffer<int, 1> buf(1);
-		{ queue initial{enable_profiling{}, cx::profiling_clock::local}; }
-		CHECK_THROWS_AS(queue{}, std::logic_error);
-		CHECK_THROWS_AS(queue{enable_profiling{}}, std::logic_error);
-		queue q{enable_profiling{}, cx::profiling_clock::local};
-		CHECK_THROWS_AS(cx::recalibrate_profiling_clocks(q), std::logic_error);
-	}
-	SECTION("explicit initialization may precede the first queue") {
-		runtime::init(nullptr, nullptr);
-		queue q{enable_profiling{}};
-		queue other{enable_profiling{}, cx::profiling_clock::shared};
-		auto copy = q;
-		CHECK(copy.submit([](handler& cgh) { cgh.host_task(on_master_node, [] {}); }).valid());
-		CHECK_THROWS_AS((queue{enable_profiling{}, cx::profiling_clock::local}), std::logic_error);
-	}
+	queue q;
+	queue other;
+	auto copy = q;
+	const auto event = submit_host_task(copy);
+	CHECK(event.valid());
+	CHECK(submit_host_task(other).valid());
+	q.wait();
+	REQUIRE(event.try_get_profiling_info());
+	CHECK(event.try_get_profiling_info()->calibration.has_value() == (clock == cx::profiling_clock::shared));
+
+	// Repeating the request is harmless, but the clock cannot change anymore.
+	CHECK_NOTHROW(cx::enable_profiling(clock));
+	CHECK_THROWS_AS(cx::enable_profiling(clock == cx::profiling_clock::shared ? cx::profiling_clock::local : cx::profiling_clock::shared), std::logic_error);
+	if(clock == cx::profiling_clock::local) { CHECK_THROWS_AS(cx::recalibrate_profiling_clocks(q), std::logic_error); }
 }
 
 TEST_CASE_METHOD(test_utils::runtime_fixture, "a dry run cannot provide execution timestamps", "[profiling]") {
 	test_utils::allow_max_log_level(log_level::warn);
 	const env::scoped_test_environment env("CELERITY_DRY_RUN_NODES", "2");
-	CHECK_THROWS_AS(queue{enable_profiling{}}, std::runtime_error);
-	queue q;
+	cx::enable_profiling();
+	CHECK_THROWS_AS(queue{}, std::runtime_error);
+	queue q; // the failed start consumed the request
+	CHECK_FALSE(submit_host_task(q).valid());
 }
 
 static cx::local_event submit_write(queue& q, buffer<int, 1>& buf, const size_t oversubscription = 1) {
@@ -86,9 +98,10 @@ TEST_CASE_METHOD(test_utils::runtime_fixture, "a local event outlives the queue 
 	const env::scoped_test_environment env(
 	    std::unordered_map<std::string, std::string>{{"CELERITY_PROFILE_KERNEL", "off"}, {"CELERITY_BACKEND_DEVICE_SUBMISSION_THREADS", threads}});
 
+	cx::enable_profiling(mode);
 	cx::local_event event;
 	{
-		queue q{enable_profiling{}, mode};
+		queue q;
 		cx::set_lookahead(q, cx::lookahead::infinite);
 		buffer<int, 1> buf(1024);
 		event = submit_write(q, buf, 2);
@@ -207,7 +220,8 @@ TEST_CASE("native timestamps are queried once and only on demand", "[profiling]"
 
 TEST_CASE_METHOD(test_utils::runtime_fixture, "discarding a pending event releases its profile without cancelling the task", "[profiling]") {
 	bool ran = false;
-	queue q{enable_profiling{}, cx::profiling_clock::local};
+	cx::enable_profiling(cx::profiling_clock::local);
+	queue q;
 	auto& rt = runtime::get_instance();
 	std::promise<void> release;
 	const auto gate = release.get_future().share();
@@ -225,7 +239,8 @@ TEST_CASE_METHOD(test_utils::runtime_fixture, "discarding a pending event releas
 }
 
 TEST_CASE_METHOD(test_utils::runtime_fixture, "event copies can be queried concurrently after graph pruning", "[profiling]") {
-	queue q{enable_profiling{}};
+	cx::enable_profiling();
+	queue q;
 	buffer<int, 1> buf(64);
 	const auto event = submit_write(q, buf);
 	q.wait();
@@ -339,7 +354,8 @@ TEST_CASE("local clock statistics use per-node origins but differences compare o
 TEST_CASE_METHOD(test_utils::runtime_fixture, "aggregation flushes lookahead without waiting for later work or inserting an epoch", "[profiling]") {
 	std::promise<void> release;
 	auto gate = release.get_future();
-	queue q{enable_profiling{}};
+	cx::enable_profiling();
+	queue q;
 	cx::set_lookahead(q, cx::lookahead::infinite);
 	q.wait();
 	const auto epoch = runtime_testspy::get_latest_epoch_reached(runtime::get_instance());
@@ -371,7 +387,8 @@ TEST_CASE_METHOD(test_utils::runtime_fixture, "aggregation flushes lookahead wit
 }
 
 TEST_CASE_METHOD(test_utils::runtime_fixture, "events retain the calibration in effect when submitted", "[profiling]") {
-	queue q{enable_profiling{}};
+	cx::enable_profiling();
+	queue q;
 	cx::set_lookahead(q, cx::lookahead::infinite);
 	buffer<int, 1> buf(128);
 	const auto old = submit_write(q, buf);

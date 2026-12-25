@@ -21,6 +21,11 @@ namespace celerity::experimental {
 /// Shared timestamps estimate time since profiling started on node zero. Local timestamps use the issuing host and SYCL clocks independently.
 enum class profiling_clock { shared, local };
 
+/// Profile every submission of the Celerity runtime. Profiling is a property of the runtime, so call this on every node before the runtime starts:
+/// before `runtime::init` and before constructing the first buffer, queue or host object. Starting the runtime then calibrates shared clocks.
+/// Repeating the call for a running runtime with the same clock has no effect. Any other call after startup throws std::logic_error.
+void enable_profiling(profiling_clock clock = profiling_clock::shared);
+
 /// The calibration in effect at submission. Add host_origin to a shared host timestamp to recover its raw steady-clock value.
 struct clock_calibration {
 	std::chrono::nanoseconds host_origin;
@@ -122,7 +127,7 @@ class local_event {
   public:
 	local_event() = default;
 
-	/// True for a submission to a profiling-enabled queue.
+	/// True for a submission to a runtime with profiling enabled.
 	bool valid() const { return m_profile != nullptr; }
 
 	/// Return an empty optional while local work is pending. This never flushes the scheduler. Throws std::logic_error for an invalid event.

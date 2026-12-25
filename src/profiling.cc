@@ -149,10 +149,12 @@ void instruction_profiler::retire(const instruction_id iid, async_event* const e
 namespace celerity::experimental {
 
 std::optional<event_profile> local_event::try_get_profiling_info() const {
-	if(!valid()) { throw std::logic_error("Cannot query an empty local_event. Enable profiling when constructing the queue."); }
+	if(!valid()) { throw std::logic_error("Cannot query an empty local_event. Call experimental::enable_profiling() before the runtime starts."); }
 	if(!m_profile->is_ready()) return std::nullopt;
 	return m_profile->get();
 }
+
+void enable_profiling(const profiling_clock clock) { detail::runtime::request_profiling(clock); }
 
 void recalibrate_profiling_clocks(queue& /* q */) { detail::runtime::get_instance().recalibrate_profiling_clocks(); }
 
