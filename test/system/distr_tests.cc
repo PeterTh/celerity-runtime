@@ -486,6 +486,8 @@ namespace detail {
 			CHECK(k.launch_index == actual.launch_index);
 			CHECK(k.kernel_submit_begin == actual.kernel_submit_begin);
 			CHECK(k.kernel_submit_end == actual.kernel_submit_end);
+			CHECK(k.complete == actual.complete);
+			CHECK(k.device_clock_correction == actual.device_clock_correction);
 			CHECK(k.command_submit == actual.command_submit);
 			CHECK(k.command_start == actual.command_start);
 			CHECK(k.command_end == actual.command_end);

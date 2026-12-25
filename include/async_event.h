@@ -72,6 +72,9 @@ class [[nodiscard]] async_event {
 	async_event() = default;
 	async_event(std::unique_ptr<async_event_impl> impl) noexcept : m_impl(std::move(impl)) {}
 
+	/// False for a default-constructed event, which cannot be queried.
+	bool is_valid() const { return m_impl != nullptr; }
+
 	/// Polls the underlying event operation to check if it has completed. This function is cheap to call repeatedly.
 	bool is_complete() const {
 		assert(m_impl != nullptr);

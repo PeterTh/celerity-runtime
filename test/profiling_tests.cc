@@ -24,6 +24,9 @@ namespace celerity::detail {
 namespace cx = experimental;
 using namespace std::chrono_literals;
 
+static cx::host_timestamp host_time(const std::chrono::nanoseconds t) { return cx::host_timestamp(t); }
+static cx::device_timestamp device_time(const std::chrono::nanoseconds t) { return cx::device_timestamp(t); }
+
 static cx::local_event submit_host_task(queue& q) {
 	return q.submit([](handler& cgh) { cgh.host_task(on_master_node, [] {}); });
 }
@@ -274,10 +277,19 @@ TEST_CASE_METHOD(test_utils::runtime_fixture, "a local event outlives the queue 
 		CHECK(info->command_start <= k.command_start);
 		CHECK(k.command_end <= info->command_end);
 		CHECK(*k.command_end - *k.command_start == std::chrono::nanoseconds(k.raw_command_end - k.raw_command_start));
+		CHECK(k.kernel_submit_end <= k.complete);
+		CHECK(k.complete <= info->complete);
 		if(mode == cx::profiling_clock::local) {
 			CHECK(k.command_submit->time_since_epoch() == std::chrono::nanoseconds(k.raw_command_submit));
 			CHECK(k.command_start->time_since_epoch() == std::chrono::nanoseconds(k.raw_command_start));
 			CHECK(k.command_end->time_since_epoch() == std::chrono::nanoseconds(k.raw_command_end));
+			CHECK(k.device_clock_correction == 0ns);
+		} else {
+			// On the shared timeline, a launch lies within the interval in which the host observed it.
+			CHECK(info->to_host_time(*k.command_submit) >= k.kernel_submit_begin);
+			CHECK(info->to_host_time(*k.command_submit) <= k.kernel_submit_end);
+			CHECK(k.command_start >= k.command_submit);
+			CHECK(info->to_host_time(*k.command_end) <= k.complete);
 		}
 	}
 	const auto again = copy.try_get_profiling_info();
@@ -327,6 +339,91 @@ TEST_CASE("native timestamps are queried once and only on demand", "[profiling]"
 		SECTION("discarding") {}
 	}
 	CHECK(queries == 0);
+}
+
+TEST_CASE("shared device timestamps are reconciled with the host's observations", "[profiling]") {
+	struct timed_event : async_event_impl {
+		explicit timed_event(const kernel_timestamps& times) : times(times) {}
+		bool is_complete() override { return true; }
+		std::optional<kernel_timestamps> get_kernel_timestamps() override { return times; }
+		kernel_timestamps times;
+	};
+	using time_point = submission_profile::clock::time_point;
+
+	// The host submits between 100 and 110 and observes completion at 200. The device clock reads 1000 at host time zero.
+	const bool shared = GENERATE(true, false);
+	profiling_clock_mapping mapping;
+	if(shared) { mapping.calibration.emplace(); }
+	mapping.native_anchor = 1000;
+	submission_profile profile(mapping, 0, {});
+	const auto add_launch = [&](const uint64_t submit, const uint64_t start, const uint64_t end) {
+		const kernel_timestamps times{{time_point(100ns), time_point(110ns)}, kernel_timestamps::device_times{submit, start, end}};
+		auto& launch = profile.kernels.emplace_back();
+		launch.event = make_async_event<timed_event>(times);
+		launch.completed = time_point(200ns);
+	};
+	add_launch(1105, 1120, 1180); // consistent
+	add_launch(1055, 1070, 1130); // device clock 50 behind
+	add_launch(1165, 1180, 1240); // device clock 60 ahead
+	add_launch(1165, 1150, 1290); // ahead, and too long to end before the observed completion
+	profile.all_batches_received = true;
+	profile.complete_if_ready();
+
+	const auto& info = profile.get();
+	REQUIRE(info.kernels.size() == 4);
+	struct expectation {
+		std::chrono::nanoseconds submit, start, end, correction;
+	};
+	const std::vector<expectation> calibrated{{105ns, 120ns, 180ns, 0ns}, {55ns, 70ns, 130ns, 0ns}, {165ns, 180ns, 240ns, 0ns}, {165ns, 150ns, 290ns, 0ns}};
+	const std::vector<expectation> reconciled{
+	    {105ns, 120ns, 180ns, 0ns}, {100ns, 100ns, 160ns, 30ns}, {110ns, 140ns, 200ns, -40ns}, {110ns, 110ns, 250ns, -40ns}};
+	const auto& expected = shared ? reconciled : calibrated;
+	for(size_t i = 0; i < info.kernels.size(); ++i) {
+		CAPTURE(i);
+		const auto& k = info.kernels[i];
+		CHECK(k.kernel_submit_begin == host_time(100ns));
+		CHECK(k.kernel_submit_end == host_time(110ns));
+		CHECK(k.complete == host_time(200ns));
+		CHECK(k.command_submit == device_time(expected[i].submit));
+		CHECK(k.command_start == device_time(expected[i].start));
+		CHECK(k.command_end == device_time(expected[i].end));
+		CHECK(k.device_clock_correction == expected[i].correction);
+		CHECK(*k.command_end - *k.command_start == std::chrono::nanoseconds(k.raw_command_end - k.raw_command_start));
+	}
+	CHECK(info.kernels[1].raw_command_start == 1070);
+	CHECK(info.command_submit == device_time(shared ? 100ns : 55ns));
+	CHECK(info.command_start == device_time(shared ? 100ns : 70ns));
+	CHECK(info.command_end == device_time(shared ? 250ns : 290ns));
+}
+
+TEST_CASE("the executor tolerates events without timing information", "[profiling]") {
+	// A backend that was not asked for timing returns plain events. Retiring them must not fail on the executor thread.
+	instruction_profiler profiler;
+	const auto profile = std::make_shared<submission_profile>(profiling_clock_mapping{}, 0, submission_profile::clock::now());
+	const auto kernel = std::make_unique<device_kernel_instruction>(instruction_id(1), 0, device_id(0), device_kernel_launcher{}, box<3>(),
+	    buffer_access_allocation_map{}, buffer_access_allocation_map{},
+	    0 //
+	    CELERITY_DETAIL_IF_ACCESSOR_BOUNDARY_CHECK(, task_type::device_compute, task_id(1), "task"));
+	const auto host_task =
+	    std::make_unique<host_task_instruction>(instruction_id(2), 0, host_task_launcher{}, box<3>(), range<3>(), buffer_access_allocation_map{},
+	        collective_group_id() //
+	        CELERITY_DETAIL_IF_ACCESSOR_BOUNDARY_CHECK(, task_type::host_compute, task_id(1), "task"));
+	const auto unlaunched = std::make_unique<device_kernel_instruction>(instruction_id(3), 0, device_id(0), device_kernel_launcher{}, box<3>(),
+	    buffer_access_allocation_map{}, buffer_access_allocation_map{},
+	    0 //
+	    CELERITY_DETAIL_IF_ACCESSOR_BOUNDARY_CHECK(, task_type::device_compute, task_id(1), "task"));
+	profiler.track({{kernel.get(), host_task.get(), unlaunched.get()}, {}}, {profile, true});
+
+	auto untimed = make_complete_event();
+	CHECK_NOTHROW(profiler.retire(instruction_id(1), &untimed));
+	untimed = make_complete_event();
+	CHECK_NOTHROW(profiler.retire(instruction_id(2), &untimed));
+	CHECK_NOTHROW(profiler.retire(instruction_id(3)));
+	CHECK(profiler.empty());
+	REQUIRE(profile->is_ready());
+
+	// The host task ran without a recorded interval. A launch without timestamps is an error that only the reader sees.
+	CHECK_THROWS_AS(profile->get(), std::runtime_error);
 }
 
 TEST_CASE_METHOD(test_utils::runtime_fixture, "discarding a pending event releases its profile without cancelling the task", "[profiling]") {
@@ -384,9 +481,6 @@ TEST_CASE("completion requires the final instruction batch even on an idle node"
 	CHECK(profile->get().complete >= profile->get().submit);
 	CHECK(profiler.empty());
 }
-
-static cx::host_timestamp host_time(const std::chrono::nanoseconds t) { return cx::host_timestamp(t); }
-static cx::device_timestamp device_time(const std::chrono::nanoseconds t) { return cx::device_timestamp(t); }
 
 template <typename A, typename B>
 concept subtractable = requires(A a, B b) { a - b; };
@@ -468,6 +562,22 @@ TEST_CASE("aggregate timestamps preserve node positions and skip absent stages",
 }
 
 TEST_CASE("intervals between shared timestamps use each node's clock readings", "[profiling]") {
+	const auto launch = [](const size_t index, const std::chrono::nanoseconds start, const std::chrono::nanoseconds end, const uint64_t raw_start,
+	                        const uint64_t raw_end) {
+		return cx::kernel_profile{.device_id = index,
+		    .launch_index = index,
+		    .kernel_submit_begin = host_time(start - 9ns),
+		    .kernel_submit_end = host_time(start - 8ns),
+		    .complete = host_time(end + 1ns),
+		    .command_submit = device_time(start - 8ns),
+		    .command_start = device_time(start),
+		    .command_end = device_time(end),
+		    .device_clock_correction = 0ns,
+		    .raw_command_submit = raw_start - 10,
+		    .raw_command_start = raw_start,
+		    .raw_command_end = raw_end};
+	};
+
 	// Two submissions on two nodes. A recalibration in between moved the origin of node 1 by 50ns.
 	std::vector<cx::event_profile> profiles(2);
 	profiles[0].calibration.emplace().host_origin = 1000ns;
@@ -475,7 +585,7 @@ TEST_CASE("intervals between shared timestamps use each node's clock readings", 
 	profiles[1].node_id = 1;
 	for(auto& p : profiles) {
 		p.submit = host_time(10ns);
-		p.kernels.push_back({0, 0, host_time(11ns), host_time(12ns), device_time(12ns), device_time(20ns), device_time(60ns), 4990, 5000, 5040});
+		p.kernels = {launch(0, 20ns, 60ns, 5000, 5040)};
 		p.command_start = device_time(20ns);
 		p.command_end = device_time(60ns);
 	}
@@ -486,8 +596,7 @@ TEST_CASE("intervals between shared timestamps use each node's clock readings", 
 		p.task_id = 1;
 		p.submit = host_time(110ns);
 		// Two launches whose calibrated timestamps moved by another 7ns against the device clock.
-		p.kernels = {{0, 0, host_time(111ns), host_time(112ns), device_time(500ns), device_time(527ns), device_time(727ns), 5480, 5500, 5700},
-		    {1, 1, host_time(113ns), host_time(114ns), device_time(600ns), device_time(627ns), device_time(677ns), 5580, 5600, 5650}};
+		p.kernels = {launch(0, 527ns, 727ns, 5500, 5700), launch(1, 627ns, 677ns, 5600, 5650)};
 		p.command_start = device_time(527ns);
 		p.command_end = device_time(727ns);
 	}

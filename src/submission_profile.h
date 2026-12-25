@@ -56,6 +56,8 @@ struct submission_profile {
 	struct kernel_execution {
 		device_id device;
 		async_event event;
+		/// When the executor retired the launch. The initializer allows aggregate initialization without this member.
+		clock::time_point completed{}; // NOLINT(readability-redundant-member-init)
 	};
 
 	std::vector<kernel_execution> kernels;

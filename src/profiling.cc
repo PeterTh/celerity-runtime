@@ -5,6 +5,7 @@
 #include "runtime.h"
 #include "submission_profile.h"
 
+#include <algorithm>
 #include <cassert>
 #include <chrono>
 #include <exception>
@@ -27,6 +28,27 @@ static void record_first(std::optional<Timestamp>& field, const Timestamp time) 
 template <typename Timestamp>
 static void record_last(std::optional<Timestamp>& field, const Timestamp time) {
 	if(!field || *field < time) { field = time; }
+}
+
+/// A device clock that drifts after calibration places launches where the host knows they cannot have been: the command is submitted during the
+/// SYCL submission, starts no earlier than that and ends before the executor has seen it complete. Use these limits to bound the error of the
+/// calibrated timestamps. The interval between start and end is measured by one clock and must not change.
+static void reconcile_with_host(experimental::kernel_profile& launch) {
+	using experimental::device_timestamp;
+	const auto on_device_timeline = [](const experimental::host_timestamp t) { return device_timestamp(t.time_since_epoch()); };
+
+	launch.command_submit = std::clamp(*launch.command_submit, on_device_timeline(launch.kernel_submit_begin), on_device_timeline(launch.kernel_submit_end));
+
+	const auto earliest_start = *launch.command_submit;
+	const auto latest_end = on_device_timeline(launch.complete);
+	auto& correction = launch.device_clock_correction;
+	if(*launch.command_start < earliest_start) {
+		correction = earliest_start - *launch.command_start; // the device clock is behind
+	} else if(*launch.command_end > latest_end) {
+		correction = std::max(latest_end - *launch.command_end, earliest_start - *launch.command_start); // the device clock is ahead
+	}
+	*launch.command_start += correction;
+	*launch.command_end += correction;
 }
 
 submission_profile::submission_profile(const profiling_clock_mapping& mapping, const node_id nid, const clock::time_point submitted_at) : mapping(mapping) {
@@ -72,13 +94,14 @@ const experimental::event_profile& submission_profile::get() {
 		try {
 			data.kernels.reserve(kernels.size());
 			for(const auto& kernel : kernels) {
-				const auto times = kernel.event.get_kernel_timestamps();
+				const auto times = kernel.event.is_valid() ? kernel.event.get_kernel_timestamps() : std::nullopt;
 				if(!times) { throw std::runtime_error("Missing timestamps for a profiled kernel."); }
 				auto& launch = data.kernels.emplace_back();
 				launch.device_id = kernel.device;
 				launch.launch_index = data.kernels.size() - 1;
 				launch.kernel_submit_begin = mapping.from_host(times->submission.begin);
 				launch.kernel_submit_end = mapping.from_host(times->submission.end);
+				launch.complete = mapping.from_host(kernel.completed);
 				record_first(data.kernel_submit_begin, launch.kernel_submit_begin);
 				record_last(data.kernel_submit_end, launch.kernel_submit_end);
 				if(const auto& device = times->device) { // absent on devices that cannot profile their queues
@@ -88,6 +111,7 @@ const experimental::event_profile& submission_profile::get() {
 					launch.raw_command_submit = device->command_submit;
 					launch.raw_command_start = device->command_start;
 					launch.raw_command_end = device->command_end;
+					if(mapping.calibration) { reconcile_with_host(launch); }
 					record_first(data.command_submit, *launch.command_submit);
 					record_first(data.command_start, *launch.command_start);
 					record_last(data.command_end, *launch.command_end);
@@ -137,9 +161,19 @@ void instruction_profiler::retire(const instruction_id iid, async_event* const e
 	if(it == m_pending.end()) return;
 	const auto& tracked = it->second;
 	auto& profile = *tracked.profile;
+	// This runs on the executor thread, so a backend that does not provide timing must not raise an error here. The reader reports a missing kernel event.
 	switch(tracked.op) {
-	case operation::kernel: profile.kernels[tracked.launch_index].event = std::move(*event); break;
-	case operation::host_task: profile.record_host_task(event->get_host_execution_interval().value()); break;
+	case operation::kernel: {
+		auto& launch = profile.kernels[tracked.launch_index];
+		launch.completed = submission_profile::clock::now();
+		if(event != nullptr) { launch.event = std::move(*event); }
+		break;
+	}
+	case operation::host_task:
+		if(const auto interval = event != nullptr && event->is_valid() ? event->get_host_execution_interval() : std::nullopt) {
+			profile.record_host_task(*interval);
+		}
+		break;
 	case operation::copy: profile.record_copy_end(); break;
 	case operation::network:
 	case operation::await_receive: profile.record_network_end(); break;

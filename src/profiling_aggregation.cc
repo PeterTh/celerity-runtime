@@ -255,8 +255,8 @@ namespace detail {
 	namespace {
 
 		// Use explicit fixed-width words, never the object representation of optional, chrono, or vector.
-		// Task and node ids are already known from the collective. Each launch has ten words, in launch index order.
-		constexpr size_t words_per_kernel = 10;
+		// Task and node ids are already known from the collective. Each launch has twelve words, in launch index order.
+		constexpr size_t words_per_kernel = 12;
 
 		std::vector<uint64_t> pack_profile(const experimental::event_profile& profile) {
 			static_assert(host_fields.size() + device_fields.size() <= 64);
@@ -287,10 +287,12 @@ namespace detail {
 				words.push_back(k.device_id);
 				pack_time(k.kernel_submit_begin);
 				pack_time(k.kernel_submit_end);
+				pack_time(k.complete);
 				words.push_back(k.command_start.has_value() ? 1 : 0); // device timestamps are all present or all absent
 				pack_time(k.command_submit.value_or(device_timestamp{}));
 				pack_time(k.command_start.value_or(device_timestamp{}));
 				pack_time(k.command_end.value_or(device_timestamp{}));
+				pack_duration(k.device_clock_correction);
 				words.push_back(k.raw_command_submit);
 				words.push_back(k.raw_command_start);
 				words.push_back(k.raw_command_end);
@@ -331,6 +333,7 @@ namespace detail {
 				k.launch_index = profile.kernels.size() - 1;
 				k.kernel_submit_begin = unpack_host();
 				k.kernel_submit_end = unpack_host();
+				k.complete = unpack_host();
 				const bool has_device_times = unpack() != 0;
 				const std::array device_times{unpack_device(), unpack_device(), unpack_device()};
 				if(has_device_times) {
@@ -338,6 +341,7 @@ namespace detail {
 					k.command_start = device_times[1];
 					k.command_end = device_times[2];
 				}
+				k.device_clock_correction = unpack_duration();
 				k.raw_command_submit = unpack();
 				k.raw_command_start = unpack();
 				k.raw_command_end = unpack();

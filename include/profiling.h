@@ -64,6 +64,7 @@ struct clock_calibration {
 	std::chrono::nanoseconds age;
 	std::chrono::nanoseconds host_uncertainty;
 	std::chrono::nanoseconds device_uncertainty; ///< Includes host_uncertainty. Neither estimate accounts for subsequent clock drift.
+	                                             ///< Equal to host_uncertainty if no device reports timestamps.
 };
 
 /// Milestones of one submission. If a stage has multiple operations, begin/start/submit denote the earliest and end the latest timestamp.
@@ -92,16 +93,25 @@ struct event_timestamps {
 	HostTimestamp complete;
 };
 
-/// One local device launch. The command timestamps are empty, and the raw values zero, if the device lacks `sycl::aspect::queue_profiling`.
+/// One local device launch. The host observes that the launch executes between `kernel_submit_begin` and `complete`.
+///
+/// The command timestamps are those of the SYCL event. They are empty, and the raw values zero, if the device lacks `sycl::aspect::queue_profiling`.
 /// The raw values preserve the unmodified SYCL timestamps even when using a shared clock.
+///
+/// A device clock can drift against the host clock after calibration. With shared clocks, the command timestamps are therefore adjusted where
+/// they contradict the host's observations: `command_submit` is confined to the submission interval, and `command_start` and `command_end` are
+/// moved together by `device_clock_correction`, so that the launch neither starts before `command_submit` nor ends after `complete`. Their
+/// difference is never changed. If the launch cannot satisfy both limits, it keeps the first. With local clocks nothing is adjusted.
 struct kernel_profile {
 	size_t device_id;
 	size_t launch_index;
-	host_timestamp kernel_submit_begin;
-	host_timestamp kernel_submit_end;
+	host_timestamp kernel_submit_begin; ///< The submission thread is about to submit the kernel to SYCL.
+	host_timestamp kernel_submit_end;   ///< The SYCL submission returned.
+	host_timestamp complete;            ///< The executor observed that the launch has completed.
 	std::optional<device_timestamp> command_submit;
 	std::optional<device_timestamp> command_start;
 	std::optional<device_timestamp> command_end;
+	std::chrono::nanoseconds device_clock_correction; ///< Zero if the device timestamps were consistent with the host's observations.
 	uint64_t raw_command_submit;
 	uint64_t raw_command_start;
 	uint64_t raw_command_end;
@@ -114,8 +124,9 @@ struct event_profile : event_timestamps<std::optional<host_timestamp>, std::opti
 	std::optional<clock_calibration> calibration; ///< Present only in shared clock mode.
 	std::vector<kernel_profile> kernels;          ///< In instruction generation order, independent of completion order.
 
-	/// Place a device timestamp of this profile on the host timeline to compare it with host timestamps. The result is exact only to within
-	/// `calibration->device_uncertainty` and the drift of the device clock since. Requires shared clocks, throws std::logic_error otherwise.
+	/// Place a device timestamp of this profile on the host timeline to compare it with host timestamps. Requires shared clocks, throws
+	/// std::logic_error otherwise. The result is an estimate: it was exact to within `calibration->device_uncertainty` when the clocks were
+	/// sampled, and a device clock that has drifted since is only known to within the bounds described for `kernel_profile`.
 	host_timestamp to_host_time(device_timestamp time) const;
 };
 
